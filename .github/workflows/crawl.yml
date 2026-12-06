@@ -2,7 +2,7 @@ name: Housing Notice Notifier
 
 on:
   schedule:
-    - cron: '0 1,9 * * *' # 매일 한국시간 오전 10시, 오후 6시
+    - cron: '17 1,9 * * *' # 매일 한국시간 오전 10시 17분, 오후 6시 17분
   workflow_dispatch:
 
 permissions:
@@ -27,6 +27,7 @@ jobs:
         env:
           LH_API_KEY: ${{ secrets.LH_API_KEY }}
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: python scraper.py
 
@@ -36,11 +37,3 @@ jobs:
           git config --local user.name "GitHub Action"
           git add notified.json
           git diff --quiet && git diff --staged --quiet || (git commit -m "Update notified history" && git push)
-
-      - name: Run scraper
-        env:
-          LH_API_KEY: ${{ secrets.LH_API_KEY }}
-          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: python scraper.py
