@@ -26,6 +26,11 @@ NOTION_HEADERS = {
 }
 
 
+def normalize_title(title):
+    """공백·특수기호 차이로 인한 동일 공고 중복 등록 방지용 정규화"""
+    return re.sub(r"\s+", "", str(title)).strip()
+
+
 def load_history():
     if os.path.exists(HISTORY_FILE):
         with open(HISTORY_FILE, "r", encoding="utf-8") as f:
@@ -71,6 +76,42 @@ def get_or_create_database():
     return create_res.json()["id"]
 
 
+def fetch_existing_notion_records(db_id):
+    """노션 DB에 이미 등록된 링크와 공고명을 조회해 중복 방지 세트 반환"""
+    query_url = f"https://api.notion.com/v1/databases/{db_id}/query"
+    existing_urls = set()
+    existing_titles = set()
+    has_more = True
+    next_cursor = None
+
+    while has_more:
+        payload = {"page_size": 100}
+        if next_cursor:
+            payload["start_cursor"] = next_cursor
+        res = requests.post(query_url, headers=NOTION_HEADERS, json=payload, timeout=15)
+        if not res.ok:
+            print(f"[노션 기존 목록 조회 경고] ({res.status_code}): {res.text[:150]}")
+            break
+
+        data = res.json()
+        for page in data.get("results", []):
+            props = page.get("properties", {})
+            url_val = props.get("링크", {}).get("url")
+            if url_val:
+                existing_urls.add(url_val.strip())
+
+            title_arr = props.get("공고명", {}).get("title", [])
+            raw_title = "".join(t.get("plain_text", "") for t in title_arr)
+            if raw_title:
+                existing_titles.add(normalize_title(raw_title))
+
+        has_more = data.get("has_more", False)
+        next_cursor = data.get("next_cursor")
+
+    print(f"[중복 체크] 노션 기존 공고 {len(existing_urls)}건 확인 완료")
+    return existing_urls, existing_titles
+
+
 def fetch_lh_pdf_bytes(item, dtl_url):
     """LH 상세정보 Open API에서 팜플렛을 제외하고 실제 모집공고문 PDF를 우선 다운로드"""
     detail_api = "https://apis.data.go.kr/B552555/lhLeaseNoticeDtlInfo1/getLeaseNoticeDtlInfo1"
@@ -110,7 +151,6 @@ def fetch_lh_pdf_bytes(item, dtl_url):
         print(f"[LH PDF 없음] PAN_ID={pan_id} 첨부파일 목록이 비어있음")
         return None
 
-    # 우선순위: 0=공고문 PDF, 1=기타 본문 PDF, 2=팜플렛/리플릿 PDF
     pdf_candidates = []
     for f in ahfl_list:
         file_name = str(f.get("CMN_AHFL_NM", ""))
@@ -210,7 +250,7 @@ def summarize_pdf(pdf_bytes):
         )
 
         api_url = (
-           "https://generativelanguage.googleapis.com/v1beta/models/"
+            "https://generativelanguage.googleapis.com/v1beta/models/"
             f"gemini-3.5-flash-lite:generateContent?key={GEMINI_API_KEY}"
         )
         res = requests.post(
@@ -345,7 +385,18 @@ def notify_all(db_id, source, title, region, start_dt, end_dt, url, pdf_bytes):
         requests.post(DISCORD_WEBHOOK_URL, json={"content": content}, timeout=10)
 
 
-def fetch_lh_notices(db_id, history):
+def is_duplicate(notice_id, title, url, history, existing_urls, existing_titles):
+    norm_t = normalize_title(title)
+    if notice_id in history:
+        return True
+    if url.strip() in existing_urls or norm_t in existing_titles:
+        print(f"[중복 건너뜀 - 노션 기존 존재] {title}")
+        history.add(notice_id)
+        return True
+    return False
+
+
+def fetch_lh_notices(db_id, history, existing_urls, existing_titles):
     url = "https://apis.data.go.kr/B552555/lhLeaseNoticeInfo1/lhLeaseNoticeInfo1"
     decoded_key = urllib.parse.unquote(LH_API_KEY)
     new_count = 0
@@ -368,17 +419,22 @@ def fetch_lh_notices(db_id, history):
                 for item in items:
                     notice_id = f"LH_{item.get('PAN_ID')}"
                     title = item.get("PAN_NM", "")
-                    if notice_id in history or not any(kw in title for kw in KEYWORDS):
+                    dtl_url = item.get("DTL_URL", "https://apply.lh.or.kr").strip()
+
+                    if not any(kw in title for kw in KEYWORDS):
+                        continue
+                    if is_duplicate(notice_id, title, dtl_url, history, existing_urls, existing_titles):
                         continue
 
                     region = item.get("CNP_CD_NM", "수도권")
                     start_dt = item.get("PAN_NT_ST_DT", "-")
                     end_dt = item.get("CLSG_DT", "-")
-                    dtl_url = item.get("DTL_URL", "https://apply.lh.or.kr")
                     pdf_bytes = fetch_lh_pdf_bytes(item, dtl_url)
 
                     notify_all(db_id, "LH", title, region, start_dt, end_dt, dtl_url, pdf_bytes)
                     history.add(notice_id)
+                    existing_urls.add(dtl_url)
+                    existing_titles.add(normalize_title(title))
                     new_count += 1
             except Exception as e:
                 print(f"[LH 조회 오류] region={cnp_cd}, status={status}: {e}")
@@ -386,7 +442,7 @@ def fetch_lh_notices(db_id, history):
     return new_count
 
 
-def fetch_sh_notices(db_id, history):
+def fetch_sh_notices(db_id, history, existing_urls, existing_titles):
     list_url = "https://housing.seoul.go.kr/site/main/sh/publicLease/list"
     new_count = 0
 
@@ -402,10 +458,12 @@ def fetch_sh_notices(db_id, history):
 
             title = link_tag.get_text(strip=True)
             href = link_tag.get("href", "")
-            full_url = urllib.parse.urljoin(list_url, href)
+            full_url = urllib.parse.urljoin(list_url, href).strip()
             notice_id = f"SH_{href}"
 
-            if notice_id in history or not any(kw in title for kw in KEYWORDS):
+            if not any(kw in title for kw in KEYWORDS):
+                continue
+            if is_duplicate(notice_id, title, full_url, history, existing_urls, existing_titles):
                 continue
 
             cols = [td.get_text(strip=True) for td in row.select("td")]
@@ -414,6 +472,8 @@ def fetch_sh_notices(db_id, history):
 
             notify_all(db_id, "SH", title, "서울특별시", "-", raw_date, full_url, pdf_bytes)
             history.add(notice_id)
+            existing_urls.add(full_url)
+            existing_titles.add(normalize_title(title))
             new_count += 1
     except Exception as e:
         print(f"[SH 크롤링 오류]: {e}")
@@ -424,8 +484,10 @@ def fetch_sh_notices(db_id, history):
 if __name__ == "__main__":
     db_id = get_or_create_database()
     history = load_history()
-    lh_new = fetch_lh_notices(db_id, history)
-    sh_new = fetch_sh_notices(db_id, history)
+    existing_urls, existing_titles = fetch_existing_notion_records(db_id)
+
+    lh_new = fetch_lh_notices(db_id, history, existing_urls, existing_titles)
+    sh_new = fetch_sh_notices(db_id, history, existing_urls, existing_titles)
     save_history(history)
     print(f"완료 - LH 신규 {lh_new}건, SH 신규 {sh_new}건 노션 업로드 완료")
 
