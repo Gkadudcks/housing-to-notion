@@ -72,13 +72,13 @@ def get_or_create_database():
 
 
 def fetch_lh_pdf_bytes(item, dtl_url):
-    """LH 상세정보 Open API에서 행복주택(061) 등 코드로 PDF URL을 찾아 세션 쿠키로 다운로드"""
+    """LH 상세정보 Open API에서 팜플렛을 제외하고 실제 모집공고문 PDF를 우선 다운로드"""
     detail_api = "https://apis.data.go.kr/B552555/lhLeaseNoticeDtlInfo1/getLeaseNoticeDtlInfo1"
     decoded_key = urllib.parse.unquote(LH_API_KEY)
     pan_id = item.get("PAN_ID", "")
 
     candidate_codes = []
-    for code in [item.get("SPL_INF_TP_CD"), "061", "060", "062", "063"]:
+    for code in [item.get("SPL_INF_TP_CD"), "063", "061", "060", "062"]:
         if code and code not in candidate_codes:
             candidate_codes.append(code)
 
@@ -110,6 +110,7 @@ def fetch_lh_pdf_bytes(item, dtl_url):
         print(f"[LH PDF 없음] PAN_ID={pan_id} 첨부파일 목록이 비어있음")
         return None
 
+    # 우선순위: 0=공고문 PDF, 1=기타 본문 PDF, 2=팜플렛/리플릿 PDF
     pdf_candidates = []
     for f in ahfl_list:
         file_name = str(f.get("CMN_AHFL_NM", ""))
@@ -117,11 +118,23 @@ def fetch_lh_pdf_bytes(item, dtl_url):
         raw_url = str(f.get("AHFL_URL", "")).strip()
         if not raw_url:
             continue
+
         full_file_url = urllib.parse.urljoin("https://apply.lh.or.kr", raw_url)
-        if ".pdf" in file_name.lower() or "pdf" in file_type.lower():
-            pdf_candidates.insert(0, (file_name, full_file_url))
-        elif "공고문" in file_type or "공고문" in file_name:
-            pdf_candidates.append((file_name, full_file_url))
+        is_pdf = ".pdf" in file_name.lower() or "pdf" in file_type.lower()
+        is_notice = "공고" in file_name or "공고" in file_type
+        is_pamphlet = any(w in file_name for w in ["팜플렛", "팸플릿", "리플릿", "카탈로그"])
+
+        if is_pdf and is_notice and not is_pamphlet:
+            priority = 0
+        elif is_pdf and not is_pamphlet:
+            priority = 1
+        elif is_pdf:
+            priority = 2
+        else:
+            continue
+        pdf_candidates.append((priority, file_name, full_file_url))
+
+    pdf_candidates.sort(key=lambda x: x[0])
 
     session = requests.Session()
     session.headers.update(HTTP_HEADERS)
@@ -130,7 +143,7 @@ def fetch_lh_pdf_bytes(item, dtl_url):
     except Exception:
         pass
 
-    for file_name, file_url in pdf_candidates:
+    for _, file_name, file_url in pdf_candidates:
         try:
             file_res = session.get(file_url, headers={"Referer": dtl_url}, timeout=25)
             if file_res.ok and b"%PDF" in file_res.content[:1024]:
@@ -144,7 +157,6 @@ def fetch_lh_pdf_bytes(item, dtl_url):
 
 
 def download_sh_pdf_bytes(page_url):
-    """SH 상세 페이지에서 공고문 PDF 첨부파일 다운로드"""
     try:
         session = requests.Session()
         session.headers.update(HTTP_HEADERS)
