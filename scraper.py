@@ -71,48 +71,82 @@ def get_or_create_database():
     return create_res.json()["id"]
 
 
-def download_pdf_from_page(page_url):
-    """상세 페이지에서 공고문 PDF 첨부파일을 찾아 바이트로 반환"""
+def fetch_lh_pdf_bytes(item, dtl_url):
+    """LH 상세정보 Open API(dsAhflInfo)에서 공고문 PDF 직접 다운로드 URL을 받아 다운로드"""
+    detail_api = "https://apis.data.go.kr/B552555/lhLeaseNoticeDtlInfo1/getLeaseNoticeDtlInfo1"
+    decoded_key = urllib.parse.unquote(LH_API_KEY)
+    params = {
+        "serviceKey": decoded_key,
+        "SPL_INF_TP_CD": item.get("SPL_INF_TP_CD", "060"),
+        "CCR_CNNT_SYS_DS_CD": item.get("CCR_CNNT_SYS_DS_CD", "03"),
+        "PAN_ID": item.get("PAN_ID", ""),
+        "UPP_AIS_TP_CD": item.get("UPP_AIS_TP_CD", "06"),
+        "AIS_TP_CD": item.get("AIS_TP_CD", "10"),
+    }
+
     try:
-        res = requests.get(page_url, headers=HTTP_HEADERS, timeout=15)
-        res.raise_for_status()
-        soup = BeautifulSoup(res.text, "html.parser")
+        res = requests.get(detail_api, params=params, timeout=15)
+        data = res.json()
+        ahfl_list = []
+        if isinstance(data, list):
+            for block in data:
+                if isinstance(block, dict) and "dsAhflInfo" in block:
+                    ahfl_list = block["dsAhflInfo"]
+                    break
 
-        candidate_urls = []
-        for a in soup.select("a"):
-            text = a.get_text(" ", strip=True)
-            href = a.get("href", "")
-            onclick = a.get("onclick", "")
+        # PDF 공고문 우선 정렬
+        pdf_candidates = []
+        for f in ahfl_list:
+            file_name = str(f.get("CMN_AHFL_NM", ""))
+            file_type = str(f.get("SL_PAN_AHFL_DS_CD_NM", ""))
+            file_url = str(f.get("AHFL_URL", "")).strip()
+            if not file_url:
+                continue
+            if ".pdf" in file_name.lower() or "pdf" in file_type.lower():
+                pdf_candidates.insert(0, file_url)
+            elif "공고문" in file_type or "공고문" in file_name:
+                pdf_candidates.append(file_url)
 
-            if ".pdf" in text.lower() or ".pdf" in href.lower():
-                if href and not href.startswith(("#", "javascript")):
-                    candidate_urls.append(urllib.parse.urljoin(page_url, href))
-                elif "fileDown" in onclick:
-                    match = re.search(r"fileDown\(['\"]?(\d+)", onclick)
-                    if match and "lh.or.kr" in page_url:
-                        fl_sn = match.group(1)
-                        candidate_urls.append(
-                            f"https://apply.lh.or.kr/lhapply/com/file/fileDown.do?flSn={fl_sn}"
-                        )
-
-        for file_url in candidate_urls:
-            file_res = requests.get(file_url, headers=HTTP_HEADERS, timeout=25)
+        session = requests.Session()
+        session.headers.update({**HTTP_HEADERS, "Referer": dtl_url})
+        for file_url in pdf_candidates:
+            file_res = session.get(file_url, timeout=25)
             if file_res.ok and file_res.content[:4] == b"%PDF":
                 return file_res.content
     except Exception as e:
-        print(f"[PDF 다운로드 건너뜀] {page_url}: {e}")
+        print(f"[LH 상세 API PDF 조회 실패] PAN_ID={item.get('PAN_ID')}: {e}")
+    return None
+
+
+def download_sh_pdf_bytes(page_url):
+    """SH 상세 페이지에서 공고문 PDF 첨부파일 다운로드"""
+    try:
+        session = requests.Session()
+        session.headers.update(HTTP_HEADERS)
+        res = session.get(page_url, timeout=15)
+        res.raise_for_status()
+        soup = BeautifulSoup(res.text, "html.parser")
+
+        for a in soup.select("a"):
+            text = a.get_text(" ", strip=True)
+            href = a.get("href", "")
+            if (".pdf" in text.lower() or ".pdf" in href.lower()) and href and not href.startswith(("#", "javascript")):
+                file_url = urllib.parse.urljoin(page_url, href)
+                file_res = session.get(file_url, headers={"Referer": page_url}, timeout=25)
+                if file_res.ok and file_res.content[:4] == b"%PDF":
+                    return file_res.content
+    except Exception as e:
+        print(f"[SH PDF 다운로드 건너뜀] {page_url}: {e}")
     return None
 
 
 def summarize_pdf(pdf_bytes):
-    """PDF 앞부분 핵심 텍스트를 추출해 Gemini API로 대학생/청년 맞춤 요약 생성"""
     if not pdf_bytes or not GEMINI_API_KEY:
         return None
 
     try:
         reader = PdfReader(io.BytesIO(pdf_bytes))
         extracted_pages = []
-        # 1~22페이지에 모집호수, 임대조건, 대학생/청년 자격, 일정이 모두 포함됨
         for page in reader.pages[:22]:
             txt = page.extract_text()
             if txt:
@@ -154,7 +188,6 @@ def summarize_pdf(pdf_bytes):
 
 
 def build_notion_children(summary_text, url):
-    """요약 텍스트를 노션 페이지 내부 블록으로 변환"""
     children = [
         {
             "object": "block",
@@ -200,7 +233,6 @@ def build_notion_children(summary_text, url):
         }
     )
 
-    # 노션 블록당 2,000자 제한을 넘지 않도록 줄 단위로 안전하게 분할
     for line in summary_text.splitlines():
         clean_line = line.strip()
         if not clean_line:
@@ -252,8 +284,7 @@ def upload_to_notion(db_id, source, title, region, raw_end_date, url, summary_te
         raise RuntimeError(f"Notion 업로드 오류 ({res.status_code}): {res.text}")
 
 
-def notify_all(db_id, source, title, region, start_dt, end_dt, url):
-    pdf_bytes = download_pdf_from_page(url)
+def notify_all(db_id, source, title, region, start_dt, end_dt, url, pdf_bytes):
     summary_text = summarize_pdf(pdf_bytes)
     upload_to_notion(db_id, source, title, region, end_dt, url, summary_text)
 
@@ -300,8 +331,9 @@ def fetch_lh_notices(db_id, history):
                     start_dt = item.get("PAN_NT_ST_DT", "-")
                     end_dt = item.get("CLSG_DT", "-")
                     dtl_url = item.get("DTL_URL", "https://apply.lh.or.kr")
+                    pdf_bytes = fetch_lh_pdf_bytes(item, dtl_url)
 
-                    notify_all(db_id, "LH", title, region, start_dt, end_dt, dtl_url)
+                    notify_all(db_id, "LH", title, region, start_dt, end_dt, dtl_url, pdf_bytes)
                     history.add(notice_id)
                     new_count += 1
             except Exception as e:
@@ -334,8 +366,9 @@ def fetch_sh_notices(db_id, history):
 
             cols = [td.get_text(strip=True) for td in row.select("td")]
             raw_date = cols[-2] if len(cols) >= 3 else "-"
+            pdf_bytes = download_sh_pdf_bytes(full_url)
 
-            notify_all(db_id, "SH", title, "서울특별시", "-", raw_date, full_url)
+            notify_all(db_id, "SH", title, "서울특별시", "-", raw_date, full_url, pdf_bytes)
             history.add(notice_id)
             new_count += 1
     except Exception as e:
