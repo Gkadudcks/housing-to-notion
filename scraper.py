@@ -72,49 +72,77 @@ def get_or_create_database():
 
 
 def fetch_lh_pdf_bytes(item, dtl_url):
-    """LH 상세정보 Open API(dsAhflInfo)에서 공고문 PDF 직접 다운로드 URL을 받아 다운로드"""
+    """LH 상세정보 Open API에서 행복주택(061) 등 코드로 PDF URL을 찾아 세션 쿠키로 다운로드"""
     detail_api = "https://apis.data.go.kr/B552555/lhLeaseNoticeDtlInfo1/getLeaseNoticeDtlInfo1"
     decoded_key = urllib.parse.unquote(LH_API_KEY)
-    params = {
-        "serviceKey": decoded_key,
-        "SPL_INF_TP_CD": item.get("SPL_INF_TP_CD", "060"),
-        "CCR_CNNT_SYS_DS_CD": item.get("CCR_CNNT_SYS_DS_CD", "03"),
-        "PAN_ID": item.get("PAN_ID", ""),
-        "UPP_AIS_TP_CD": item.get("UPP_AIS_TP_CD", "06"),
-        "AIS_TP_CD": item.get("AIS_TP_CD", "10"),
-    }
+    pan_id = item.get("PAN_ID", "")
 
+    # 행복주택은 주로 061, 일반임대는 060 사용
+    candidate_codes = []
+    for code in [item.get("SPL_INF_TP_CD"), "061", "060", "062", "063"]:
+        if code and code not in candidate_codes:
+            candidate_codes.append(code)
+
+    ahfl_list = []
+    for spl_code in candidate_codes:
+        params = {
+            "serviceKey": decoded_key,
+            "SPL_INF_TP_CD": spl_code,
+            "CCR_CNNT_SYS_DS_CD": item.get("CCR_CNNT_SYS_DS_CD") or "03",
+            "PAN_ID": pan_id,
+            "UPP_AIS_TP_CD": item.get("UPP_AIS_TP_CD") or "06",
+            "AIS_TP_CD": item.get("AIS_TP_CD") or "10",
+        }
+        try:
+            res = requests.get(detail_api, params=params, timeout=15)
+            data = res.json()
+            if isinstance(data, list):
+                for block in data:
+                    if isinstance(block, dict) and block.get("dsAhflInfo"):
+                        ahfl_list = block["dsAhflInfo"]
+                        break
+            if ahfl_list:
+                print(f"[LH 상세 API] PAN_ID={pan_id}, code={spl_code} -> 첨부파일 {len(ahfl_list)}건 발견")
+                break
+        except Exception as e:
+            print(f"[LH 상세 API 오류] PAN_ID={pan_id}, code={spl_code}: {e}")
+
+    if not ahfl_list:
+        print(f"[LH PDF 없음] PAN_ID={pan_id} 첨부파일 목록이 비어있음 (상세정보 API 활용신청 여부 확인 필요)")
+        return None
+
+    pdf_candidates = []
+    for f in ahfl_list:
+        file_name = str(f.get("CMN_AHFL_NM", ""))
+        file_type = str(f.get("SL_PAN_AHFL_DS_CD_NM", ""))
+        raw_url = str(f.get("AHFL_URL", "")).strip()
+        if not raw_url:
+            continue
+        full_file_url = urllib.parse.urljoin("https://apply.lh.or.kr", raw_url)
+        if ".pdf" in file_name.lower() or "pdf" in file_type.lower():
+            pdf_candidates.insert(0, (file_name, full_file_url))
+        elif "공고문" in file_type or "공고문" in file_name:
+            pdf_candidates.append((file_name, full_file_url))
+
+    # 상세 페이지를 먼저 방문해 세션 쿠키(JSESSIONID) 획득 후 다운로드
+    session = requests.Session()
+    session.headers.update(HTTP_HEADERS)
     try:
-        res = requests.get(detail_api, params=params, timeout=15)
-        data = res.json()
-        ahfl_list = []
-        if isinstance(data, list):
-            for block in data:
-                if isinstance(block, dict) and "dsAhflInfo" in block:
-                    ahfl_list = block["dsAhflInfo"]
-                    break
+        session.get(dtl_url, timeout=15)
+    except Exception:
+        pass
 
-        # PDF 공고문 우선 정렬
-        pdf_candidates = []
-        for f in ahfl_list:
-            file_name = str(f.get("CMN_AHFL_NM", ""))
-            file_type = str(f.get("SL_PAN_AHFL_DS_CD_NM", ""))
-            file_url = str(f.get("AHFL_URL", "")).strip()
-            if not file_url:
-                continue
-            if ".pdf" in file_name.lower() or "pdf" in file_type.lower():
-                pdf_candidates.insert(0, file_url)
-            elif "공고문" in file_type or "공고문" in file_name:
-                pdf_candidates.append(file_url)
-
-        session = requests.Session()
-        session.headers.update({**HTTP_HEADERS, "Referer": dtl_url})
-        for file_url in pdf_candidates:
-            file_res = session.get(file_url, timeout=25)
-            if file_res.ok and file_res.content[:4] == b"%PDF":
+    for file_name, file_url in pdf_candidates:
+        try:
+            file_res = session.get(file_url, headers={"Referer": dtl_url}, timeout=25)
+            if file_res.ok and b"%PDF" in file_res.content[:1024]:
+                print(f"[LH PDF 다운로드 성공] {file_name} ({len(file_res.content)} bytes)")
                 return file_res.content
-    except Exception as e:
-        print(f"[LH 상세 API PDF 조회 실패] PAN_ID={item.get('PAN_ID')}: {e}")
+            else:
+                print(f"[LH PDF 응답 비정상] {file_name}: status={file_res.status_code}, head={file_res.content[:60]}")
+        except Exception as e:
+            print(f"[LH PDF 다운로드 예외] {file_name}: {e}")
+
     return None
 
 
@@ -133,7 +161,8 @@ def download_sh_pdf_bytes(page_url):
             if (".pdf" in text.lower() or ".pdf" in href.lower()) and href and not href.startswith(("#", "javascript")):
                 file_url = urllib.parse.urljoin(page_url, href)
                 file_res = session.get(file_url, headers={"Referer": page_url}, timeout=25)
-                if file_res.ok and file_res.content[:4] == b"%PDF":
+                if file_res.ok and b"%PDF" in file_res.content[:1024]:
+                    print(f"[SH PDF 다운로드 성공] {text}")
                     return file_res.content
     except Exception as e:
         print(f"[SH PDF 다운로드 건너뜀] {page_url}: {e}")
@@ -141,7 +170,10 @@ def download_sh_pdf_bytes(page_url):
 
 
 def summarize_pdf(pdf_bytes):
-    if not pdf_bytes or not GEMINI_API_KEY:
+    if not pdf_bytes:
+        return None
+    if not GEMINI_API_KEY:
+        print("[요약 건너뜀] GitHub Secrets에 GEMINI_API_KEY가 설정되지 않았습니다.")
         return None
 
     try:
@@ -154,6 +186,7 @@ def summarize_pdf(pdf_bytes):
 
         full_text = "\n".join(extracted_pages)[:35000]
         if len(full_text.strip()) < 200:
+            print("[요약 건너뜀] 스캔 이미지 PDF라 추출된 텍스트가 부족합니다.")
             return None
 
         prompt = (
@@ -181,7 +214,9 @@ def summarize_pdf(pdf_bytes):
             return None
 
         data = res.json()
-        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        summary = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        print("[Gemini 요약 완료]")
+        return summary
     except Exception as e:
         print(f"[PDF 요약 실패]: {e}")
         return None
@@ -324,63 +359,4 @@ def fetch_lh_notices(db_id, history):
                 for item in items:
                     notice_id = f"LH_{item.get('PAN_ID')}"
                     title = item.get("PAN_NM", "")
-                    if notice_id in history or not any(kw in title for kw in KEYWORDS):
-                        continue
-
-                    region = item.get("CNP_CD_NM", "수도권")
-                    start_dt = item.get("PAN_NT_ST_DT", "-")
-                    end_dt = item.get("CLSG_DT", "-")
-                    dtl_url = item.get("DTL_URL", "https://apply.lh.or.kr")
-                    pdf_bytes = fetch_lh_pdf_bytes(item, dtl_url)
-
-                    notify_all(db_id, "LH", title, region, start_dt, end_dt, dtl_url, pdf_bytes)
-                    history.add(notice_id)
-                    new_count += 1
-            except Exception as e:
-                print(f"[LH 조회 오류] region={cnp_cd}, status={status}: {e}")
-
-    return new_count
-
-
-def fetch_sh_notices(db_id, history):
-    list_url = "https://housing.seoul.go.kr/site/main/sh/publicLease/list"
-    new_count = 0
-
-    try:
-        res = requests.get(list_url, headers=HTTP_HEADERS, timeout=15)
-        res.raise_for_status()
-        soup = BeautifulSoup(res.text, "html.parser")
-
-        for row in soup.select("table tbody tr"):
-            link_tag = row.select_one("td a")
-            if not link_tag:
-                continue
-
-            title = link_tag.get_text(strip=True)
-            href = link_tag.get("href", "")
-            full_url = urllib.parse.urljoin(list_url, href)
-            notice_id = f"SH_{href}"
-
-            if notice_id in history or not any(kw in title for kw in KEYWORDS):
-                continue
-
-            cols = [td.get_text(strip=True) for td in row.select("td")]
-            raw_date = cols[-2] if len(cols) >= 3 else "-"
-            pdf_bytes = download_sh_pdf_bytes(full_url)
-
-            notify_all(db_id, "SH", title, "서울특별시", "-", raw_date, full_url, pdf_bytes)
-            history.add(notice_id)
-            new_count += 1
-    except Exception as e:
-        print(f"[SH 크롤링 오류]: {e}")
-
-    return new_count
-
-
-if __name__ == "__main__":
-    db_id = get_or_create_database()
-    history = load_history()
-    lh_new = fetch_lh_notices(db_id, history)
-    sh_new = fetch_sh_notices(db_id, history)
-    save_history(history)
-    print(f"완료 - LH 신규 {lh_new}건, SH 신규 {sh_new}건 노션 업로드 완료")
+                    if notice_id in history or not any(kw in
