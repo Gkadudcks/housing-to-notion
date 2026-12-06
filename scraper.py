@@ -264,6 +264,100 @@ def download_sh_pdf_bytes(page_url):
     return None
 
 
+RENT_KEYWORDS = ("임대보증금", "월임대료", "임대조건")
+
+
+def _clean_cell(cell):
+    if cell is None:
+        return ""
+    return re.sub(r"\s+", " ", str(cell)).strip()
+
+
+def extract_rent_tables(pdf_bytes, max_pages=15):
+    """임대조건 표를 행/열 구조 그대로 추출한다.
+
+    pypdf의 extract_text()는 표의 열 순서를 뒤섞어서 '계약금'을 '월임대료'로 읽는 등
+    금액이 엉뚱하게 매칭되는 문제가 있어, 임대조건 표만 pdfplumber로 따로 뽑는다.
+    """
+    try:
+        import pdfplumber
+    except ImportError:
+        print("[임대조건 표 추출 건너뜀] pdfplumber 미설치")
+        return ""
+
+    blocks = []
+    try:
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            for page_no, page in enumerate(pdf.pages[:max_pages], start=1):
+                page_text = page.extract_text() or ""
+                if not any(k in page_text for k in RENT_KEYWORDS):
+                    continue
+
+                for table in page.extract_tables():
+                    rows = [[_clean_cell(c) for c in row] for row in table if row]
+                    flat = " ".join(" ".join(r) for r in rows)
+                    if not any(k in flat for k in ("보증금", "임대료")):
+                        continue
+
+                    # 표 바로 위에 있는 단지명(예: '■ 가좌 행복주택')을 찾아 표 제목으로 붙인다
+                    title_hits = re.findall(r"■\s*([^\n■]+)", page_text)
+                    title = " / ".join(t.strip() for t in title_hits) or f"{page_no}페이지 표"
+                    lines = [f"[표: {title} (p.{page_no})]"]
+                    lines += [" | ".join(r) for r in rows]
+                    blocks.append("\n".join(lines))
+    except Exception as e:
+        print(f"[임대조건 표 추출 실패]: {e}")
+        return ""
+
+    result = "\n\n".join(blocks)[:12000]
+    print(f"[임대조건 표 추출] {len(blocks)}개 표")
+    return result
+
+
+def _parse_won(num_text):
+    try:
+        return int(num_text.replace(",", ""))
+    except ValueError:
+        return None
+
+
+def validate_rent_section(summary):
+    """3번(임대조건) 항목에서 '월 OOO원' 값이 상식 범위를 벗어나면 경고 줄을 붙인다.
+
+    행복주택 월임대료는 보통 수만~수십만 원이므로, 1만원 미만이나 200만원 초과면
+    표의 다른 열(계약금·잔금 등)을 잘못 읽었을 가능성이 높다.
+    """
+    lines = summary.splitlines()
+    in_sec3 = False
+    suspicious = False
+
+    for line in lines:
+        if re.match(r"^(?:#{1,3}\s*|\*{0,2})3\.", line.strip()):
+            in_sec3 = True
+            continue
+        if in_sec3 and re.match(r"^(?:#{1,3}\s*|\*{0,2})4\.", line.strip()):
+            break
+        if not in_sec3:
+            continue
+        for m in re.finditer(r"월\s*(?:임대료)?\s*:?\s*([\d,]+)\s*원", line):
+            won = _parse_won(m.group(1))
+            if won is not None and not (10_000 <= won <= 2_000_000):
+                suspicious = True
+
+    if not suspicious:
+        return summary
+
+    print("[임대조건 검증] 월임대료 값이 비정상 범위 → 경고 추가")
+    warning = "- **⚠️ 확인 필요:** 자동 추출한 임대료 값이 비정상적이에요. 반드시 원문 공고문의 임대조건 표를 확인하세요."
+    out, inserted = [], False
+    for line in lines:
+        out.append(line)
+        if not inserted and re.match(r"^(?:#{1,3}\s*|\*{0,2})3\.", line.strip()):
+            out.append(warning)
+            inserted = True
+    return "\n".join(out)
+
+
 def summarize_pdf(pdf_bytes):
     if not pdf_bytes:
         return None
@@ -279,20 +373,37 @@ def summarize_pdf(pdf_bytes):
             if txt:
                 extracted_pages.append(txt)
 
-        full_text = "\n".join(extracted_pages)[:35000]
+        full_text = "\n".join(extracted_pages)[:30000]
         if len(full_text.strip()) < 200:
             print("[요약 건너뜀] 추출된 텍스트 부족")
             return None
+
+        rent_tables = extract_rent_tables(pdf_bytes)
+        rent_block = (
+            f"[임대조건 표 - 셀 단위로 정확히 추출한 데이터, 금액은 반드시 여기서만 가져올 것]\n{rent_tables}\n\n"
+            if rent_tables
+            else ""
+        )
 
         prompt = (
             "다음은 공공임대주택 입주자 모집공고문 PDF 텍스트이다.\n"
             "지원자 조건은 [대학생 계층 또는 청년 계층 / 서울·인천 거주 / 1순위]이다.\n"
             "인사말이나 구분선(---) 없이 아래 4가지 항목만 핵심 위주로 간결하게 정리하라.\n"
             "각 항목 제목은 반드시 '### 1. ...' 형식으로 작성하고, 세부 내용은 '- **항목:** 내용' 형식으로 작성하라.\n\n"
-            "### 1. 지원 가능 여부 및 모집 인원 (대학생·청년 계층 포함 여부, 주택형별 모집호수)\n"
+            "### 1. 지원 가능 여부 및 모집 인원 (대학생·청년 계층 포함 여부, 단지별·주택형별 모집호수)\n"
             "### 2. 핵심 일정 (청약접수, 서류대상자 발표, 서류제출, 최종발표)\n"
-            "### 3. 단지 위치 및 임대조건 (보증금 / 월임대료 기본 및 최대전환 조건)\n"
+            "### 3. 단지 위치 및 임대조건 (단지별·주택형별 보증금 / 월임대료, 기본 및 최대전환 조건)\n"
             "### 4. 필수 주의사항 (중복신청 제한, 청약통장 필요 여부, 특이사항)\n\n"
+            "[임대조건·모집호수 작성 규칙 - 반드시 지킬 것]\n"
+            "1. 금액과 호수는 [임대조건 표]의 값만 사용한다. 본문 텍스트의 숫자는 열 순서가 섞여 있으므로 금액 근거로 쓰지 않는다.\n"
+            "2. 임대보증금은 '계'(합계) 열의 값이다. '계약금'·'잔금' 열은 보증금을 나눠 내는 금액이므로 절대 보증금이나 월임대료로 쓰지 않는다.\n"
+            "3. 월임대료는 '월임대료(원)' 열의 값이며 단위는 원이다. 보증금 단위가 '천원'이면 만원으로 환산해 함께 적는다. (예: 37,400천원 → 3,740만원)\n"
+            "4. 최대전환 조건은 두 가지다: 보증금을 최대로 올리고 월임대료를 낮추는 경우, 보증금을 최대로 낮추고 월임대료를 올리는 경우. 둘 다 적는다.\n"
+            "5. 모집호수는 '모집 예비자수'(금회 공급) 열을 쓴다. '건설호수'와 혼동하지 않는다.\n"
+            "6. 단지가 여러 개면 단지별로 나눠 적는다. 대학생·청년 계층 행은 빠짐없이 적고, 그 외 계층은 한 줄로 요약한다.\n"
+            "7. 표에서 확인할 수 없는 값은 추측하지 말고 '공고문 확인'이라고 적는다.\n"
+            "8. 임대조건 한 줄 형식: '- **[단지] 주택형(계층):** 보증금 3,740만원 / 월 155,830원 (최대전환: 5,540만원 / 월 65,830원 또는 640만원 / 월 246,240원)'\n\n"
+            f"{rent_block}"
             f"[공고문 본문]\n{full_text}"
         )
 
@@ -302,8 +413,11 @@ def summarize_pdf(pdf_bytes):
         )
         res = requests.post(
             api_url,
-            json={"contents": [{"parts": [{"text": prompt}]}]},
-            timeout=40,
+            json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0},
+            },
+            timeout=60,
         )
         if not res.ok:
             print(f"[Gemini API 오류] ({res.status_code}): {res.text[:200]}")
@@ -311,6 +425,7 @@ def summarize_pdf(pdf_bytes):
 
         data = res.json()
         summary = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        summary = validate_rent_section(summary)
         print("[Gemini 요약 완료]")
         return summary
     except Exception as e:
