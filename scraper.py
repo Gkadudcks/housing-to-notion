@@ -25,6 +25,13 @@ NOTION_HEADERS = {
     "Notion-Version": "2022-06-28",
 }
 
+SECTION_STYLES = {
+    "1": ("🎯", "blue_background", "1. 지원 가능 여부 및 모집 인원"),
+    "2": ("📅", "green_background", "2. 핵심 일정"),
+    "3": ("💰", "yellow_background", "3. 단지 위치 및 임대조건"),
+    "4": ("⚠️", "red_background", "4. 필수 주의사항"),
+}
+
 
 def normalize_title(title):
     """공백·특수기호 차이로 인한 동일 공고 중복 등록 방지용 정규화"""
@@ -43,18 +50,42 @@ def save_history(history):
         json.dump(sorted(list(history)), f, ensure_ascii=False, indent=2)
 
 
-def get_or_create_database():
-    children_url = f"https://api.notion.com/v1/blocks/{NOTION_PAGE_ID}/children"
+def find_database_in_page(block_id, depth=0):
+    """사용자가 꾸민 메인 페이지는 건드리지 않고 기존 인라인 DB만 탐색"""
+    if depth > 3:
+        return None
+
+    children_url = f"https://api.notion.com/v1/blocks/{block_id}/children?page_size=100"
     res = requests.get(children_url, headers=NOTION_HEADERS, timeout=15)
     if not res.ok:
-        raise RuntimeError(f"노션 페이지 접근 실패 ({res.status_code}): {res.text}")
+        if depth == 0:
+            raise RuntimeError(f"노션 페이지 접근 실패 ({res.status_code}): {res.text}")
+        return None
 
-    for block in res.json().get("results", []):
-        if (
-            block.get("type") == "child_database"
-            and block.get("child_database", {}).get("title") == DB_TITLE
-        ):
+    blocks = res.json().get("results", [])
+    for block in blocks:
+        if block.get("type") == "child_database":
             return block["id"]
+
+    for block in blocks:
+        if block.get("has_children") and block.get("type") in (
+            "column_list",
+            "column",
+            "callout",
+            "toggle",
+            "synced_block",
+        ):
+            found = find_database_in_page(block["id"], depth + 1)
+            if found:
+                return found
+
+    return None
+
+
+def get_or_create_database():
+    existing_db_id = find_database_in_page(NOTION_PAGE_ID)
+    if existing_db_id:
+        return existing_db_id
 
     create_url = "https://api.notion.com/v1/databases"
     payload = {
@@ -66,7 +97,6 @@ def get_or_create_database():
             "기관": {"select": {}},
             "지역": {"select": {}},
             "접수마감일": {"date": {}},
-            "상태": {"select": {}},
             "링크": {"url": {}},
         },
     }
@@ -76,8 +106,24 @@ def get_or_create_database():
     return create_res.json()["id"]
 
 
-def fetch_existing_notion_records(db_id):
+def inspect_database_schema(db_id):
+    """현재 노션 DB의 실제 컬럼 구성을 조회해 삭제/변경된 열이 있어도 유연하게 매핑"""
+    res = requests.get(f"https://api.notion.com/v1/databases/{db_id}", headers=NOTION_HEADERS, timeout=15)
+    if not res.ok:
+        raise RuntimeError(f"노션 DB 스키마 조회 실패 ({res.status_code}): {res.text}")
+
+    data = res.json()
+    props = data.get("properties", {})
+    col_info = ", ".join(f"{k}({v.get('type')})" for k, v in props.items())
+    print(f"[노션 DB 연결 완료] 컬럼: {col_info}")
+    return props
+
+
+def fetch_existing_notion_records(db_id, schema):
     """노션 DB에 이미 등록된 링크와 공고명을 조회해 중복 방지 세트 반환"""
+    title_col = next((k for k, v in schema.items() if v.get("type") == "title"), "공고명")
+    url_col = next((k for k, v in schema.items() if v.get("type") == "url"), "링크")
+
     query_url = f"https://api.notion.com/v1/databases/{db_id}/query"
     existing_urls = set()
     existing_titles = set()
@@ -96,11 +142,11 @@ def fetch_existing_notion_records(db_id):
         data = res.json()
         for page in data.get("results", []):
             props = page.get("properties", {})
-            url_val = props.get("링크", {}).get("url")
+            url_val = props.get(url_col, {}).get("url")
             if url_val:
                 existing_urls.add(url_val.strip())
 
-            title_arr = props.get("공고명", {}).get("title", [])
+            title_arr = props.get(title_col, {}).get("title", [])
             raw_title = "".join(t.get("plain_text", "") for t in title_arr)
             if raw_title:
                 existing_titles.add(normalize_title(raw_title))
@@ -241,7 +287,7 @@ def summarize_pdf(pdf_bytes):
         prompt = (
             "다음은 공공임대주택 입주자 모집공고문 PDF 텍스트이다.\n"
             "지원자 조건은 [대학생 계층 또는 청년 계층 / 서울·인천 거주 / 1순위]이다.\n"
-            "인사말 없이 아래 4가지 항목만 핵심 위주로 간결하게 정리하라.\n"
+            "인사말이나 구분선(---) 없이 아래 4가지 항목만 핵심 위주로 간결하게 정리하라.\n"
             "각 항목 제목은 반드시 '### 1. ...' 형식으로 작성하고, 세부 내용은 '- **항목:** 내용' 형식으로 작성하라.\n\n"
             "### 1. 지원 가능 여부 및 모집 인원 (대학생·청년 계층 포함 여부, 주택형별 모집호수)\n"
             "### 2. 핵심 일정 (청약접수, 서류대상자 발표, 서류제출, 최종발표)\n"
@@ -289,19 +335,45 @@ def parse_rich_text(text):
     return rich_text or [{"type": "text", "text": {"content": ""}}]
 
 
-def build_notion_children(summary_text, url):
-    """마크다운 요약을 노션 네이티브 블록(소제목, 구분선, 글머리 기호, 볼드)으로 변환"""
+def make_bullet_block(text):
+    clean = re.sub(r"^[-*•]\s+", "", text.strip())
+    return {
+        "object": "block",
+        "type": "bulleted_list_item",
+        "bulleted_list_item": {"rich_text": parse_rich_text(clean)},
+    }
+
+
+def make_todo_block(text):
+    return {
+        "object": "block",
+        "type": "to_do",
+        "to_do": {
+            "rich_text": [{"type": "text", "text": {"content": text}}],
+            "checked": False,
+        },
+    }
+
+
+def build_notion_children(source, region, start_dt, end_dt, summary_text, url):
+    """공고 상세 페이지 내부를 4색 카드형 콜아웃과 체크리스트로 구성"""
+    period_text = f"{start_dt} ~ {end_dt}" if start_dt and start_dt != "-" else (end_dt or "공고문 확인")
+
     children = [
         {
             "object": "block",
             "type": "callout",
             "callout": {
                 "icon": {"type": "emoji", "emoji": "📌"},
+                "color": "gray_background",
                 "rich_text": [
+                    {"type": "text", "text": {"content": f"[{source} · {region}]  "}, "annotations": {"bold": True}},
+                    {"type": "text", "text": {"content": f"일정: {period_text}   |   "}},
                     {
                         "type": "text",
-                        "text": {"content": "원문 공고 페이지 바로가기", "link": {"url": url}},
-                    }
+                        "text": {"content": "👉 원문 공고 페이지 바로가기 ↗", "link": {"url": url}},
+                        "annotations": {"bold": True},
+                    },
                 ],
             },
         }
@@ -311,16 +383,18 @@ def build_notion_children(summary_text, url):
         children.append(
             {
                 "object": "block",
-                "type": "paragraph",
-                "paragraph": {
+                "type": "callout",
+                "callout": {
+                    "icon": {"type": "emoji", "emoji": "ℹ️"},
+                    "color": "yellow_background",
                     "rich_text": [
                         {
                             "type": "text",
                             "text": {
-                                "content": "※ PDF 공고문이 첨부되지 않았거나 자동 추출 대상이 아닌 공고입니다. 위 링크에서 원문을 확인하세요."
+                                "content": "PDF 공고문이 첨부되지 않았거나 자동 추출 대상이 아닌 공고입니다. 위 링크에서 원문을 직접 확인하세요."
                             },
                         }
-                    ]
+                    ],
                 },
             }
         )
@@ -336,91 +410,116 @@ def build_notion_children(summary_text, url):
         }
     )
 
+    sections = {"1": [], "2": [], "3": [], "4": []}
+    misc_lines = []
+    current_sec = None
+
     for line in summary_text.splitlines():
         clean_line = line.strip()
-        if not clean_line:
+        if not clean_line or clean_line in ("---", "***", "___"):
             continue
 
-        # 1. 구분선 (---, ***, ___)
-        if clean_line in ("---", "***", "___"):
-            children.append({"object": "block", "type": "divider", "divider": {}})
+        sec_match = re.match(r"^(?:#{1,3}\s*|\*{0,2})([1-4])\.\s*(.+?)\*{0,2}$", clean_line)
+        if sec_match:
+            current_sec = sec_match.group(1)
             continue
 
-        # 2. 마크다운 헤딩 (### 또는 ##) 및 번호 소제목 (**1. ...**)
-        sec_match = re.match(r"^(?:#{2,3}\s+|\*{0,2})([1-4]\.\s+.+?)\*{0,2}$", clean_line)
-        if clean_line.startswith("### ") or sec_match:
-            heading_text = sec_match.group(1) if sec_match else clean_line[4:].replace("**", "")
-            children.append(
-                {
-                    "object": "block",
-                    "type": "heading_3",
-                    "heading_3": {"rich_text": parse_rich_text(heading_text)},
-                }
-            )
-            continue
+        if current_sec in sections:
+            sections[current_sec].append(clean_line)
+        else:
+            misc_lines.append(clean_line)
 
-        if clean_line.startswith("## "):
-            heading_text = clean_line[3:].replace("**", "")
-            children.append(
-                {
-                    "object": "block",
-                    "type": "heading_2",
-                    "heading_2": {"rich_text": parse_rich_text(heading_text)},
-                }
-            )
+    for sec_num in ["1", "2", "3", "4"]:
+        items = sections[sec_num]
+        if not items:
             continue
+        emoji, color, default_title = SECTION_STYLES[sec_num]
+        nested_bullets = [make_bullet_block(item) for item in items][:80]
 
-        # 3. 글머리 기호 목록 (-, *, •)
-        bullet_match = re.match(r"^[-*•]\s+(.*)$", clean_line)
-        if bullet_match:
-            children.append(
-                {
-                    "object": "block",
-                    "type": "bulleted_list_item",
-                    "bulleted_list_item": {"rich_text": parse_rich_text(bullet_match.group(1))},
-                }
-            )
-            continue
+        card_block = {
+            "object": "block",
+            "type": "callout",
+            "callout": {
+                "icon": {"type": "emoji", "emoji": emoji},
+                "color": color,
+                "rich_text": [{"type": "text", "text": {"content": default_title}, "annotations": {"bold": True}}],
+            },
+        }
+        if nested_bullets:
+            card_block["callout"]["children"] = nested_bullets
+        children.append(card_block)
 
-        # 4. 일반 문단 (인라인 **볼드** 유지)
-        children.append(
-            {
-                "object": "block",
-                "type": "paragraph",
-                "paragraph": {"rich_text": parse_rich_text(clean_line)},
-            }
-        )
+    for line in misc_lines:
+        children.append(make_bullet_block(line))
+
+    children.append({"object": "block", "type": "divider", "divider": {}})
+    children.append(
+        {
+            "object": "block",
+            "type": "heading_3",
+            "heading_3": {"rich_text": [{"type": "text", "text": {"content": "✅ 청약 준비 체크리스트"}}]},
+        }
+    )
+    children.extend(
+        [
+            make_todo_block("공고문 원문 PDF에서 세부 자격요건 및 배점 기준 직접 확인"),
+            make_todo_block("청약통장 납입횟수 및 1순위 해당 여부 확인"),
+            make_todo_block("청약 접수 시작일·마감일 캘린더 알림 등록"),
+        ]
+    )
 
     return children[:100]
 
 
-def parse_iso_date(raw_text):
-    if not raw_text:
-        return None
-    match = re.search(r"(20\d{2})[.\-/]?(\d{2})[.\-/]?(\d{2})", str(raw_text))
-    if match:
-        return f"{match.group(1)}-{match.group(2)}-{match.group(3)}"
+def resolve_deadline_iso(source, raw_end_date, summary_text):
+    """캘린더 뷰용 접수마감일(YYYY-MM-DD) 추출: SH 공고는 요약 본문의 청약접수 마감일 우선 사용"""
+    if source == "SH" and summary_text:
+        for line in summary_text.splitlines():
+            if "청약" in line or "접수" in line:
+                dates = re.findall(r"(20\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})", line)
+                if dates:
+                    y, m, d = dates[-1]
+                    return f"{y}-{int(m):02d}-{int(d):02d}"
+
+    if raw_end_date:
+        match = re.search(r"(20\d{2})[.\-/]?(\d{2})[.\-/]?(\d{2})", str(raw_end_date))
+        if match:
+            return f"{match.group(1)}-{match.group(2)}-{match.group(3)}"
     return None
 
 
-def upload_to_notion(db_id, source, title, region, raw_end_date, url, summary_text):
+def upload_to_notion(db_id, schema, source, title, region, start_dt, raw_end_date, url, summary_text):
     api_url = "https://api.notion.com/v1/pages"
+    title_col = next((k for k, v in schema.items() if v.get("type") == "title"), "공고명")
+    url_col = next((k for k, v in schema.items() if v.get("type") == "url"), "링크")
+    date_col = next((k for k, v in schema.items() if v.get("type") == "date"), "접수마감일")
+
     properties = {
-        "공고명": {"title": [{"text": {"content": title}}]},
-        "기관": {"select": {"name": source}},
-        "지역": {"select": {"name": region}},
-        "상태": {"select": {"name": "검토전"}},
-        "링크": {"url": url},
+        title_col: {"title": [{"text": {"content": title}}]},
     }
+    if "기관" in schema:
+        properties["기관"] = {"select": {"name": source}}
+    if "지역" in schema:
+        properties["지역"] = {"select": {"name": region}}
+    if url_col in schema:
+        properties[url_col] = {"url": url}
+    if "상태" in schema:
+        st_type = schema["상태"].get("type")
+        if st_type == "select":
+            properties["상태"] = {"select": {"name": "검토전"}}
+        elif st_type == "status":
+            properties["상태"] = {"status": {"name": "검토전"}}
 
-    iso_date = parse_iso_date(raw_end_date)
-    if iso_date:
-        properties["접수마감일"] = {"date": {"start": iso_date}}
+    iso_date = resolve_deadline_iso(source, raw_end_date, summary_text)
+    if iso_date and date_col in schema:
+        properties[date_col] = {"date": {"start": iso_date}}
 
+    page_emoji = "🏠" if source == "LH" else "🏙️"
     payload = {
         "parent": {"database_id": db_id},
+        "icon": {"type": "emoji", "emoji": page_emoji},
         "properties": properties,
-        "children": build_notion_children(summary_text, url),
+        "children": build_notion_children(source, region, start_dt, raw_end_date, summary_text, url),
     }
 
     res = requests.post(api_url, headers=NOTION_HEADERS, json=payload, timeout=20)
@@ -428,9 +527,9 @@ def upload_to_notion(db_id, source, title, region, raw_end_date, url, summary_te
         raise RuntimeError(f"Notion 업로드 오류 ({res.status_code}): {res.text}")
 
 
-def notify_all(db_id, source, title, region, start_dt, end_dt, url, pdf_bytes):
+def notify_all(db_id, schema, source, title, region, start_dt, end_dt, url, pdf_bytes):
     summary_text = summarize_pdf(pdf_bytes)
-    upload_to_notion(db_id, source, title, region, end_dt, url, summary_text)
+    upload_to_notion(db_id, schema, source, title, region, start_dt, end_dt, url, summary_text)
 
     if DISCORD_WEBHOOK_URL:
         period = f"{start_dt} ~ {end_dt}" if start_dt != "-" else end_dt
@@ -456,7 +555,7 @@ def is_duplicate(notice_id, title, url, history, existing_urls, existing_titles)
     return False
 
 
-def fetch_lh_notices(db_id, history, existing_urls, existing_titles):
+def fetch_lh_notices(db_id, schema, history, existing_urls, existing_titles):
     url = "https://apis.data.go.kr/B552555/lhLeaseNoticeInfo1/lhLeaseNoticeInfo1"
     decoded_key = urllib.parse.unquote(LH_API_KEY)
     new_count = 0
@@ -491,7 +590,7 @@ def fetch_lh_notices(db_id, history, existing_urls, existing_titles):
                     end_dt = item.get("CLSG_DT", "-")
                     pdf_bytes = fetch_lh_pdf_bytes(item, dtl_url)
 
-                    notify_all(db_id, "LH", title, region, start_dt, end_dt, dtl_url, pdf_bytes)
+                    notify_all(db_id, schema, "LH", title, region, start_dt, end_dt, dtl_url, pdf_bytes)
                     history.add(notice_id)
                     existing_urls.add(dtl_url)
                     existing_titles.add(normalize_title(title))
@@ -502,7 +601,7 @@ def fetch_lh_notices(db_id, history, existing_urls, existing_titles):
     return new_count
 
 
-def fetch_sh_notices(db_id, history, existing_urls, existing_titles):
+def fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles):
     list_url = "https://housing.seoul.go.kr/site/main/sh/publicLease/list"
     new_count = 0
 
@@ -530,7 +629,7 @@ def fetch_sh_notices(db_id, history, existing_urls, existing_titles):
             raw_date = cols[-2] if len(cols) >= 3 else "-"
             pdf_bytes = download_sh_pdf_bytes(full_url)
 
-            notify_all(db_id, "SH", title, "서울특별시", "-", raw_date, full_url, pdf_bytes)
+            notify_all(db_id, schema, "SH", title, "서울특별시", "-", raw_date, full_url, pdf_bytes)
             history.add(notice_id)
             existing_urls.add(full_url)
             existing_titles.add(normalize_title(title))
@@ -543,11 +642,12 @@ def fetch_sh_notices(db_id, history, existing_urls, existing_titles):
 
 if __name__ == "__main__":
     db_id = get_or_create_database()
+    schema = inspect_database_schema(db_id)
     history = load_history()
-    existing_urls, existing_titles = fetch_existing_notion_records(db_id)
+    existing_urls, existing_titles = fetch_existing_notion_records(db_id, schema)
 
-    lh_new = fetch_lh_notices(db_id, history, existing_urls, existing_titles)
-    sh_new = fetch_sh_notices(db_id, history, existing_urls, existing_titles)
+    lh_new = fetch_lh_notices(db_id, schema, history, existing_urls, existing_titles)
+    sh_new = fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles)
     save_history(history)
     print(f"완료 - LH 신규 {lh_new}건, SH 신규 {sh_new}건 노션 업로드 완료")
 
