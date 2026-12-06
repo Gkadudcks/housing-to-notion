@@ -1,12 +1,14 @@
 name: Housing Notice Notifier
 
 on:
-  schedule:
-    - cron: '17 1,9 * * *' # 매일 한국시간 오전 10시 17분, 오후 6시 17분
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: housing-scraper-lock
+  cancel-in-progress: false
 
 jobs:
   run-scraper:
