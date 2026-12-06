@@ -1,13 +1,16 @@
+import io
 import os
 import re
 import json
 import urllib.parse
 import requests
 from bs4 import BeautifulSoup
+from pypdf import PdfReader
 
 LH_API_KEY = os.environ["LH_API_KEY"]
 NOTION_TOKEN = os.environ["NOTION_TOKEN"]
 NOTION_PAGE_ID = os.environ.get("NOTION_PAGE_ID", "42d92df2210c800ca3a5d6ae4554bcc4").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 
 DB_TITLE = "LH·SH 행복주택 청약 공고"
@@ -15,6 +18,7 @@ HISTORY_FILE = "notified.json"
 KEYWORDS = ["행복주택", "청년", "대학생", "안심주택", "역세권", "경쟁률", "서류제출"]
 TARGET_REGIONS = ["11", "28"]  # 11: 서울, 28: 인천
 
+HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 NOTION_HEADERS = {
     "Authorization": f"Bearer {NOTION_TOKEN}",
     "Content-Type": "application/json",
@@ -35,13 +39,10 @@ def save_history(history):
 
 
 def get_or_create_database():
-    """지정된 노션 페이지에 DB가 없으면 자동으로 생성하고, 있으면 ID를 반환"""
     children_url = f"https://api.notion.com/v1/blocks/{NOTION_PAGE_ID}/children"
     res = requests.get(children_url, headers=NOTION_HEADERS, timeout=15)
     if not res.ok:
-        raise RuntimeError(
-            f"노션 페이지 접근 실패 ({res.status_code}): 페이지 우측 상단 '••• -> 연결'에서 API 통합을 추가했는지 확인하세요.\n{res.text}"
-        )
+        raise RuntimeError(f"노션 페이지 접근 실패 ({res.status_code}): {res.text}")
 
     for block in res.json().get("results", []):
         if (
@@ -50,7 +51,6 @@ def get_or_create_database():
         ):
             return block["id"]
 
-    # DB가 없으면 6개 속성을 갖춘 인라인 데이터베이스 자동 생성
     create_url = "https://api.notion.com/v1/databases"
     payload = {
         "parent": {"type": "page_id", "page_id": NOTION_PAGE_ID},
@@ -67,10 +67,155 @@ def get_or_create_database():
     }
     create_res = requests.post(create_url, headers=NOTION_HEADERS, json=payload, timeout=15)
     if not create_res.ok:
-        raise RuntimeError(f"노션 DB 자동 생성 실패 ({create_res.status_code}): {create_res.text}")
-
-    print("노션 데이터베이스 자동 생성 완료")
+        raise RuntimeError(f"노션 DB 생성 실패 ({create_res.status_code}): {create_res.text}")
     return create_res.json()["id"]
+
+
+def download_pdf_from_page(page_url):
+    """상세 페이지에서 공고문 PDF 첨부파일을 찾아 바이트로 반환"""
+    try:
+        res = requests.get(page_url, headers=HTTP_HEADERS, timeout=15)
+        res.raise_for_status()
+        soup = BeautifulSoup(res.text, "html.parser")
+
+        candidate_urls = []
+        for a in soup.select("a"):
+            text = a.get_text(" ", strip=True)
+            href = a.get("href", "")
+            onclick = a.get("onclick", "")
+
+            if ".pdf" in text.lower() or ".pdf" in href.lower():
+                if href and not href.startswith(("#", "javascript")):
+                    candidate_urls.append(urllib.parse.urljoin(page_url, href))
+                elif "fileDown" in onclick:
+                    match = re.search(r"fileDown\(['\"]?(\d+)", onclick)
+                    if match and "lh.or.kr" in page_url:
+                        fl_sn = match.group(1)
+                        candidate_urls.append(
+                            f"https://apply.lh.or.kr/lhapply/com/file/fileDown.do?flSn={fl_sn}"
+                        )
+
+        for file_url in candidate_urls:
+            file_res = requests.get(file_url, headers=HTTP_HEADERS, timeout=25)
+            if file_res.ok and file_res.content[:4] == b"%PDF":
+                return file_res.content
+    except Exception as e:
+        print(f"[PDF 다운로드 건너뜀] {page_url}: {e}")
+    return None
+
+
+def summarize_pdf(pdf_bytes):
+    """PDF 앞부분 핵심 텍스트를 추출해 Gemini API로 대학생/청년 맞춤 요약 생성"""
+    if not pdf_bytes or not GEMINI_API_KEY:
+        return None
+
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        extracted_pages = []
+        # 1~22페이지에 모집호수, 임대조건, 대학생/청년 자격, 일정이 모두 포함됨
+        for page in reader.pages[:22]:
+            txt = page.extract_text()
+            if txt:
+                extracted_pages.append(txt)
+
+        full_text = "\n".join(extracted_pages)[:35000]
+        if len(full_text.strip()) < 200:
+            return None
+
+        prompt = (
+            "다음은 공공임대주택 입주자 모집공고문 PDF 텍스트이다.\n"
+            "지원자 조건은 [대학생 계층 또는 청년 계층 / 서울·인천 거주 / 1순위]이다.\n"
+            "인사말 없이 아래 4가지 항목만 핵심 위주로 간결하게 정리하라.\n\n"
+            "1. 지원 가능 여부 및 모집 인원 (대학생·청년 계층 포함 여부, 주택형별 모집호수)\n"
+            "2. 핵심 일정 (청약접수, 서류대상자 발표, 서류제출, 최종발표)\n"
+            "3. 단지 위치 및 임대조건 (보증금 / 월임대료 기본 및 최대전환 조건)\n"
+            "4. 필수 주의사항 (중복신청 제한, 청약통장 필요 여부, 특이사항)\n\n"
+            f"[공고문 본문]\n{full_text}"
+        )
+
+        api_url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+        )
+        res = requests.post(
+            api_url,
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=40,
+        )
+        if not res.ok:
+            print(f"[Gemini API 오류] ({res.status_code}): {res.text[:200]}")
+            return None
+
+        data = res.json()
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except Exception as e:
+        print(f"[PDF 요약 실패]: {e}")
+        return None
+
+
+def build_notion_children(summary_text, url):
+    """요약 텍스트를 노션 페이지 내부 블록으로 변환"""
+    children = [
+        {
+            "object": "block",
+            "type": "callout",
+            "callout": {
+                "icon": {"type": "emoji", "emoji": "📌"},
+                "rich_text": [
+                    {
+                        "type": "text",
+                        "text": {"content": "원문 공고 페이지 바로가기", "link": {"url": url}},
+                    }
+                ],
+            },
+        }
+    ]
+
+    if not summary_text:
+        children.append(
+            {
+                "object": "block",
+                "type": "paragraph",
+                "paragraph": {
+                    "rich_text": [
+                        {
+                            "type": "text",
+                            "text": {
+                                "content": "※ PDF 공고문이 첨부되지 않았거나 자동 추출 대상이 아닌 공고입니다. 위 링크에서 원문을 확인하세요."
+                            },
+                        }
+                    ]
+                },
+            }
+        )
+        return children
+
+    children.append(
+        {
+            "object": "block",
+            "type": "heading_3",
+            "heading_3": {
+                "rich_text": [{"type": "text", "text": {"content": "🤖 AI 공고문 핵심 요약 (대학생·청년 1순위 기준)"}}]
+            },
+        }
+    )
+
+    # 노션 블록당 2,000자 제한을 넘지 않도록 줄 단위로 안전하게 분할
+    for line in summary_text.splitlines():
+        clean_line = line.strip()
+        if not clean_line:
+            continue
+        for i in range(0, len(clean_line), 1900):
+            children.append(
+                {
+                    "object": "block",
+                    "type": "paragraph",
+                    "paragraph": {
+                        "rich_text": [{"type": "text", "text": {"content": clean_line[i : i + 1900]}}]
+                    },
+                }
+            )
+    return children
 
 
 def parse_iso_date(raw_text):
@@ -82,7 +227,7 @@ def parse_iso_date(raw_text):
     return None
 
 
-def upload_to_notion(db_id, source, title, region, raw_end_date, url):
+def upload_to_notion(db_id, source, title, region, raw_end_date, url, summary_text):
     api_url = "https://api.notion.com/v1/pages"
     properties = {
         "공고명": {"title": [{"text": {"content": title}}]},
@@ -99,29 +244,30 @@ def upload_to_notion(db_id, source, title, region, raw_end_date, url):
     payload = {
         "parent": {"database_id": db_id},
         "properties": properties,
+        "children": build_notion_children(summary_text, url),
     }
 
-    res = requests.post(api_url, headers=NOTION_HEADERS, json=payload, timeout=15)
+    res = requests.post(api_url, headers=NOTION_HEADERS, json=payload, timeout=20)
     if not res.ok:
         raise RuntimeError(f"Notion 업로드 오류 ({res.status_code}): {res.text}")
 
 
-def send_discord(source, title, region, period, url):
-    if not DISCORD_WEBHOOK_URL:
-        return
-    content = (
-        f"🏠 **[{source}] 새 공고 노션 등록 완료**\n"
-        f"**{title}**\n"
-        f"• 지역: {region} | 일정: {period}\n"
-        f"• 링크: {url}"
-    )
-    requests.post(DISCORD_WEBHOOK_URL, json={"content": content}, timeout=10)
-
-
 def notify_all(db_id, source, title, region, start_dt, end_dt, url):
-    upload_to_notion(db_id, source, title, region, end_dt, url)
-    period = f"{start_dt} ~ {end_dt}" if start_dt != "-" else end_dt
-    send_discord(source, title, region, period, url)
+    pdf_bytes = download_pdf_from_page(url)
+    summary_text = summarize_pdf(pdf_bytes)
+    upload_to_notion(db_id, source, title, region, end_dt, url, summary_text)
+
+    if DISCORD_WEBHOOK_URL:
+        period = f"{start_dt} ~ {end_dt}" if start_dt != "-" else end_dt
+        content = (
+            f"🏠 **[{source}] 새 공고 노션 등록 완료**\n"
+            f"**{title}**\n"
+            f"• 지역: {region} | 일정: {period}\n"
+            f"• 링크: {url}"
+        )
+        if summary_text:
+            content += f"\n\n{summary_text[:1400]}"
+        requests.post(DISCORD_WEBHOOK_URL, json={"content": content}, timeout=10)
 
 
 def fetch_lh_notices(db_id, history):
@@ -166,11 +312,10 @@ def fetch_lh_notices(db_id, history):
 
 def fetch_sh_notices(db_id, history):
     list_url = "https://housing.seoul.go.kr/site/main/sh/publicLease/list"
-    headers = {"User-Agent": "Mozilla/5.0"}
     new_count = 0
 
     try:
-        res = requests.get(list_url, headers=headers, timeout=15)
+        res = requests.get(list_url, headers=HTTP_HEADERS, timeout=15)
         res.raise_for_status()
         soup = BeautifulSoup(res.text, "html.parser")
 
