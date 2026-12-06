@@ -13,7 +13,7 @@ NOTION_PAGE_ID = os.environ.get("NOTION_PAGE_ID", "42d92df2210c800ca3a5d6ae4554b
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 
-DB_TITLE = "LH·SH 행복주택 청약 공고"
+DB_TITLE = "LH·SH·iH 행복주택 청약 공고"
 HISTORY_FILE = "notified.json"
 KEYWORDS = ["행복주택", "청년", "대학생", "안심주택", "역세권", "경쟁률", "서류제출"]
 TARGET_REGIONS = ["11", "28"]  # 11: 서울, 28: 인천
@@ -472,7 +472,12 @@ def make_todo_block(text):
 
 def build_notion_children(source, region, start_dt, end_dt, summary_text, url):
     """공고 상세 페이지 내부를 4색 카드형 콜아웃과 체크리스트로 구성"""
-    period_text = f"{start_dt} ~ {end_dt}" if start_dt and start_dt != "-" else (end_dt or "공고문 확인")
+    if start_dt and start_dt != "-" and end_dt:
+        period_text = f"{start_dt} ~ {end_dt}"
+    elif start_dt and start_dt != "-":
+        period_text = f"공고일 {start_dt} (접수 일정은 아래 요약 참고)"
+    else:
+        period_text = end_dt or "공고문 확인"
 
     children = [
         {
@@ -587,8 +592,8 @@ def build_notion_children(source, region, start_dt, end_dt, summary_text, url):
 
 
 def resolve_deadline_iso(source, raw_end_date, summary_text):
-    """캘린더 뷰용 접수마감일(YYYY-MM-DD) 추출: SH 공고는 요약 본문의 청약접수 마감일 우선 사용"""
-    if source == "SH" and summary_text:
+    """캘린더 뷰용 접수마감일(YYYY-MM-DD) 추출: SH·iH 공고는 요약 본문의 청약접수 마감일 우선 사용"""
+    if source in ("SH", "iH") and summary_text:
         for line in summary_text.splitlines():
             if "청약" in line or "접수" in line:
                 dates = re.findall(r"(20\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})", line)
@@ -629,7 +634,7 @@ def upload_to_notion(db_id, schema, source, title, region, start_dt, raw_end_dat
     if iso_date and date_col in schema:
         properties[date_col] = {"date": {"start": iso_date}}
 
-    page_emoji = "🏠" if source == "LH" else "🏙️"
+    page_emoji = {"LH": "🏠", "SH": "🏙️", "iH": "🌊"}.get(source, "🏠")
     payload = {
         "parent": {"database_id": db_id},
         "icon": {"type": "emoji", "emoji": page_emoji},
@@ -647,7 +652,12 @@ def notify_all(db_id, schema, source, title, region, start_dt, end_dt, url, pdf_
     upload_to_notion(db_id, schema, source, title, region, start_dt, end_dt, url, summary_text)
 
     if DISCORD_WEBHOOK_URL:
-        period = f"{start_dt} ~ {end_dt}" if start_dt != "-" else end_dt
+        if start_dt != "-" and end_dt:
+            period = f"{start_dt} ~ {end_dt}"
+        elif start_dt != "-":
+            period = f"공고일 {start_dt}"
+        else:
+            period = end_dt
         content = (
             f"🏠 **[{source}] 새 공고 노션 등록 완료**\n"
             f"**{title}**\n"
@@ -755,6 +765,90 @@ def fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles):
     return new_count
 
 
+IH_BASE = "https://www.ih.co.kr"
+IH_LIST_URL = IH_BASE + "/main/bbs/bbsMsgList.do?cate1=general&bcd=notice&pgdiv=general&pgno={page}"
+IH_MAX_PAGES = 2
+# iH 게시판에는 모집 공고 외에 추첨결과·계약안내·상가 공고가 섞여 있어서 따로 걸러낸다
+IH_EXCLUDE_WORDS = ["결과", "추첨", "지정", "계약체결", "입주안내", "일정 안내", "지연", "상가", "발표"]
+
+
+def download_ih_pdf_bytes(detail_url, session):
+    """iH 공고 상세 페이지의 첨부파일 중 '공고문' PDF를 우선 다운로드 (hwp만 있으면 None)"""
+    try:
+        res = session.get(detail_url, timeout=15)
+        res.raise_for_status()
+        soup = BeautifulSoup(res.text, "html.parser")
+
+        candidates = []
+        for a in soup.select("a[href*='bbsMsgFileDown.do']"):
+            href = a.get("href", "")
+            name = a.get_text(" ", strip=True)
+            if "bcd=notice" not in href or not name.lower().endswith(".pdf"):
+                continue
+            priority = 0 if "공고" in name else 1
+            candidates.append((priority, name, urllib.parse.urljoin(IH_BASE, href)))
+
+        for _, name, file_url in sorted(candidates):
+            file_res = session.get(file_url, headers={"Referer": detail_url}, timeout=25)
+            if file_res.ok and b"%PDF" in file_res.content[:1024]:
+                print(f"[iH PDF 다운로드 성공] {name}")
+                return file_res.content
+        print(f"[iH PDF 없음] PDF 공고문 첨부가 없음(hwp 등): {detail_url}")
+    except Exception as e:
+        print(f"[iH PDF 다운로드 건너뜀] {detail_url}: {e}")
+    return None
+
+
+def fetch_ih_notices(db_id, schema, history, existing_urls, existing_titles):
+    """인천도시공사(iH) 임대 입주자모집공고 게시판 크롤링"""
+    new_count = 0
+    session = requests.Session()
+    session.headers.update(HTTP_HEADERS)
+
+    for page in range(1, IH_MAX_PAGES + 1):
+        try:
+            res = session.get(IH_LIST_URL.format(page=page), timeout=15)
+            res.raise_for_status()
+            soup = BeautifulSoup(res.text, "html.parser")
+        except Exception as e:
+            print(f"[iH 목록 조회 오류] page={page}: {e}")
+            continue
+
+        for title_tag in soup.select("p.title a[href*='bbsMsgDetail.do']"):
+            title = title_tag.get_text(strip=True)
+            href = title_tag.get("href", "")
+
+            if "모집" not in title or not any(kw in title for kw in KEYWORDS):
+                continue
+            if any(w in title for w in IH_EXCLUDE_WORDS):
+                continue
+
+            seq_match = re.search(r"msg_seq=(\d+)", href)
+            if not seq_match:
+                continue
+            msg_seq = seq_match.group(1)
+            notice_id = f"IH_{msg_seq}"
+            # pgno 등 페이지 위치 파라미터를 빼고 고정 URL로 저장해야 중복 체크가 안정적이다
+            detail_url = f"{IH_BASE}/main/bbs/bbsMsgDetail.do?msg_seq={msg_seq}&cate1=general&bcd=notice&pgdiv=general"
+
+            if is_duplicate(notice_id, title, detail_url, history, existing_urls, existing_titles):
+                continue
+
+            item = title_tag.find_parent("li")
+            date_tag = item.select_one("li[title='작성일']") if item else None
+            posted_date = date_tag.get_text(strip=True) if date_tag else "-"
+
+            pdf_bytes = download_ih_pdf_bytes(detail_url, session)
+            # iH 목록에는 접수마감일이 없어서 end_dt는 비워두고, AI 요약의 청약접수 일정에서 마감일을 뽑는다
+            notify_all(db_id, schema, "iH", title, "인천광역시", posted_date, "", detail_url, pdf_bytes)
+            history.add(notice_id)
+            existing_urls.add(detail_url)
+            existing_titles.add(normalize_title(title))
+            new_count += 1
+
+    return new_count
+
+
 if __name__ == "__main__":
     db_id = get_or_create_database()
     schema = inspect_database_schema(db_id)
@@ -763,7 +857,8 @@ if __name__ == "__main__":
 
     lh_new = fetch_lh_notices(db_id, schema, history, existing_urls, existing_titles)
     sh_new = fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles)
+    ih_new = fetch_ih_notices(db_id, schema, history, existing_urls, existing_titles)
     save_history(history)
-    print(f"완료 - LH 신규 {lh_new}건, SH 신규 {sh_new}건 노션 업로드 완료")
+    print(f"완료 - LH 신규 {lh_new}건, SH 신규 {sh_new}건, iH 신규 {ih_new}건 노션 업로드 완료")
 
 # END OF FILE
