@@ -210,8 +210,8 @@ def summarize_pdf(pdf_bytes):
         )
 
         api_url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+           "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"gemini-3.5-flash-lite:generateContent?key={GEMINI_API_KEY}"
         )
         res = requests.post(
             api_url,
