@@ -241,11 +241,12 @@ def summarize_pdf(pdf_bytes):
         prompt = (
             "다음은 공공임대주택 입주자 모집공고문 PDF 텍스트이다.\n"
             "지원자 조건은 [대학생 계층 또는 청년 계층 / 서울·인천 거주 / 1순위]이다.\n"
-            "인사말 없이 아래 4가지 항목만 핵심 위주로 간결하게 정리하라.\n\n"
-            "1. 지원 가능 여부 및 모집 인원 (대학생·청년 계층 포함 여부, 주택형별 모집호수)\n"
-            "2. 핵심 일정 (청약접수, 서류대상자 발표, 서류제출, 최종발표)\n"
-            "3. 단지 위치 및 임대조건 (보증금 / 월임대료 기본 및 최대전환 조건)\n"
-            "4. 필수 주의사항 (중복신청 제한, 청약통장 필요 여부, 특이사항)\n\n"
+            "인사말 없이 아래 4가지 항목만 핵심 위주로 간결하게 정리하라.\n"
+            "각 항목 제목은 반드시 '### 1. ...' 형식으로 작성하고, 세부 내용은 '- **항목:** 내용' 형식으로 작성하라.\n\n"
+            "### 1. 지원 가능 여부 및 모집 인원 (대학생·청년 계층 포함 여부, 주택형별 모집호수)\n"
+            "### 2. 핵심 일정 (청약접수, 서류대상자 발표, 서류제출, 최종발표)\n"
+            "### 3. 단지 위치 및 임대조건 (보증금 / 월임대료 기본 및 최대전환 조건)\n"
+            "### 4. 필수 주의사항 (중복신청 제한, 청약통장 필요 여부, 특이사항)\n\n"
             f"[공고문 본문]\n{full_text}"
         )
 
@@ -271,7 +272,25 @@ def summarize_pdf(pdf_bytes):
         return None
 
 
+def parse_rich_text(text):
+    """**굵게** 마크다운을 노션 rich_text(bold 속성) 배열로 변환"""
+    parts = re.split(r"(\*\*.*?\*\*)", text)
+    rich_text = []
+    for part in parts:
+        if not part:
+            continue
+        is_bold = part.startswith("**") and part.endswith("**") and len(part) > 4
+        content = part[2:-2] if is_bold else part
+        for i in range(0, len(content), 1900):
+            item = {"type": "text", "text": {"content": content[i : i + 1900]}}
+            if is_bold:
+                item["annotations"] = {"bold": True}
+            rich_text.append(item)
+    return rich_text or [{"type": "text", "text": {"content": ""}}]
+
+
 def build_notion_children(summary_text, url):
+    """마크다운 요약을 노션 네이티브 블록(소제목, 구분선, 글머리 기호, 볼드)으로 변환"""
     children = [
         {
             "object": "block",
@@ -310,8 +329,8 @@ def build_notion_children(summary_text, url):
     children.append(
         {
             "object": "block",
-            "type": "heading_3",
-            "heading_3": {
+            "type": "heading_2",
+            "heading_2": {
                 "rich_text": [{"type": "text", "text": {"content": "🤖 AI 공고문 핵심 요약 (대학생·청년 1순위 기준)"}}]
             },
         }
@@ -321,17 +340,58 @@ def build_notion_children(summary_text, url):
         clean_line = line.strip()
         if not clean_line:
             continue
-        for i in range(0, len(clean_line), 1900):
+
+        # 1. 구분선 (---, ***, ___)
+        if clean_line in ("---", "***", "___"):
+            children.append({"object": "block", "type": "divider", "divider": {}})
+            continue
+
+        # 2. 마크다운 헤딩 (### 또는 ##) 및 번호 소제목 (**1. ...**)
+        sec_match = re.match(r"^(?:#{2,3}\s+|\*{0,2})([1-4]\.\s+.+?)\*{0,2}$", clean_line)
+        if clean_line.startswith("### ") or sec_match:
+            heading_text = sec_match.group(1) if sec_match else clean_line[4:].replace("**", "")
             children.append(
                 {
                     "object": "block",
-                    "type": "paragraph",
-                    "paragraph": {
-                        "rich_text": [{"type": "text", "text": {"content": clean_line[i : i + 1900]}}]
-                    },
+                    "type": "heading_3",
+                    "heading_3": {"rich_text": parse_rich_text(heading_text)},
                 }
             )
-    return children
+            continue
+
+        if clean_line.startswith("## "):
+            heading_text = clean_line[3:].replace("**", "")
+            children.append(
+                {
+                    "object": "block",
+                    "type": "heading_2",
+                    "heading_2": {"rich_text": parse_rich_text(heading_text)},
+                }
+            )
+            continue
+
+        # 3. 글머리 기호 목록 (-, *, •)
+        bullet_match = re.match(r"^[-*•]\s+(.*)$", clean_line)
+        if bullet_match:
+            children.append(
+                {
+                    "object": "block",
+                    "type": "bulleted_list_item",
+                    "bulleted_list_item": {"rich_text": parse_rich_text(bullet_match.group(1))},
+                }
+            )
+            continue
+
+        # 4. 일반 문단 (인라인 **볼드** 유지)
+        children.append(
+            {
+                "object": "block",
+                "type": "paragraph",
+                "paragraph": {"rich_text": parse_rich_text(clean_line)},
+            }
+        )
+
+    return children[:100]
 
 
 def parse_iso_date(raw_text):
