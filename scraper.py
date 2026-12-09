@@ -13,10 +13,24 @@ NOTION_PAGE_ID = os.environ.get("NOTION_PAGE_ID", "42d92df2210c800ca3a5d6ae4554b
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 
-DB_TITLE = "LH·SH·iH 행복주택 청약 공고"
+DB_TITLE = "LH·SH 행복주택 청약 공고"
 HISTORY_FILE = "notified.json"
-KEYWORDS = ["행복주택", "청년", "대학생", "안심주택", "역세권", "경쟁률", "서류제출"]
+KEYWORDS = [
+    "행복주택",
+    "매입임대",
+    "기숙사형",
+    "청년",
+    "대학생",
+    "안심주택",
+    "역세권",
+    "경쟁률",
+    "서류제출",
+]
 TARGET_REGIONS = ["11", "28"]  # 11: 서울, 28: 인천
+TARGET_CATEGORIES = [
+    ("06", "행복주택"),
+    ("13", "매입임대"),
+]
 
 HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 NOTION_HEADERS = {
@@ -163,9 +177,16 @@ def fetch_lh_pdf_bytes(item, dtl_url):
     detail_api = "https://apis.data.go.kr/B552555/lhLeaseNoticeDtlInfo1/getLeaseNoticeDtlInfo1"
     decoded_key = urllib.parse.unquote(LH_API_KEY)
     pan_id = item.get("PAN_ID", "")
+    upp_cd = item.get("UPP_AIS_TP_CD") or "06"
+    default_ais = "07" if upp_cd == "13" else "10"
 
+    fallback_codes = (
+        ["130", "131", "132", "133", "134", "135"]
+        if upp_cd == "13"
+        else ["063", "061", "060", "062"]
+    )
     candidate_codes = []
-    for code in [item.get("SPL_INF_TP_CD"), "063", "061", "060", "062"]:
+    for code in [item.get("SPL_INF_TP_CD")] + fallback_codes:
         if code and code not in candidate_codes:
             candidate_codes.append(code)
 
@@ -176,8 +197,8 @@ def fetch_lh_pdf_bytes(item, dtl_url):
             "SPL_INF_TP_CD": spl_code,
             "CCR_CNNT_SYS_DS_CD": item.get("CCR_CNNT_SYS_DS_CD") or "03",
             "PAN_ID": pan_id,
-            "UPP_AIS_TP_CD": item.get("UPP_AIS_TP_CD") or "06",
-            "AIS_TP_CD": item.get("AIS_TP_CD") or "10",
+            "UPP_AIS_TP_CD": upp_cd,
+            "AIS_TP_CD": item.get("AIS_TP_CD") or default_ais,
         }
         try:
             res = requests.get(detail_api, params=params, timeout=15)
@@ -264,100 +285,6 @@ def download_sh_pdf_bytes(page_url):
     return None
 
 
-RENT_KEYWORDS = ("임대보증금", "월임대료", "임대조건")
-
-
-def _clean_cell(cell):
-    if cell is None:
-        return ""
-    return re.sub(r"\s+", " ", str(cell)).strip()
-
-
-def extract_rent_tables(pdf_bytes, max_pages=15):
-    """임대조건 표를 행/열 구조 그대로 추출한다.
-
-    pypdf의 extract_text()는 표의 열 순서를 뒤섞어서 '계약금'을 '월임대료'로 읽는 등
-    금액이 엉뚱하게 매칭되는 문제가 있어, 임대조건 표만 pdfplumber로 따로 뽑는다.
-    """
-    try:
-        import pdfplumber
-    except ImportError:
-        print("[임대조건 표 추출 건너뜀] pdfplumber 미설치")
-        return ""
-
-    blocks = []
-    try:
-        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-            for page_no, page in enumerate(pdf.pages[:max_pages], start=1):
-                page_text = page.extract_text() or ""
-                if not any(k in page_text for k in RENT_KEYWORDS):
-                    continue
-
-                for table in page.extract_tables():
-                    rows = [[_clean_cell(c) for c in row] for row in table if row]
-                    flat = " ".join(" ".join(r) for r in rows)
-                    if not any(k in flat for k in ("보증금", "임대료")):
-                        continue
-
-                    # 표 바로 위에 있는 단지명(예: '■ 가좌 행복주택')을 찾아 표 제목으로 붙인다
-                    title_hits = re.findall(r"■\s*([^\n■]+)", page_text)
-                    title = " / ".join(t.strip() for t in title_hits) or f"{page_no}페이지 표"
-                    lines = [f"[표: {title} (p.{page_no})]"]
-                    lines += [" | ".join(r) for r in rows]
-                    blocks.append("\n".join(lines))
-    except Exception as e:
-        print(f"[임대조건 표 추출 실패]: {e}")
-        return ""
-
-    result = "\n\n".join(blocks)[:12000]
-    print(f"[임대조건 표 추출] {len(blocks)}개 표")
-    return result
-
-
-def _parse_won(num_text):
-    try:
-        return int(num_text.replace(",", ""))
-    except ValueError:
-        return None
-
-
-def validate_rent_section(summary):
-    """3번(임대조건) 항목에서 '월 OOO원' 값이 상식 범위를 벗어나면 경고 줄을 붙인다.
-
-    행복주택 월임대료는 보통 수만~수십만 원이므로, 1만원 미만이나 200만원 초과면
-    표의 다른 열(계약금·잔금 등)을 잘못 읽었을 가능성이 높다.
-    """
-    lines = summary.splitlines()
-    in_sec3 = False
-    suspicious = False
-
-    for line in lines:
-        if re.match(r"^(?:#{1,3}\s*|\*{0,2})3\.", line.strip()):
-            in_sec3 = True
-            continue
-        if in_sec3 and re.match(r"^(?:#{1,3}\s*|\*{0,2})4\.", line.strip()):
-            break
-        if not in_sec3:
-            continue
-        for m in re.finditer(r"월\s*(?:임대료)?\s*:?\s*([\d,]+)\s*원", line):
-            won = _parse_won(m.group(1))
-            if won is not None and not (10_000 <= won <= 2_000_000):
-                suspicious = True
-
-    if not suspicious:
-        return summary
-
-    print("[임대조건 검증] 월임대료 값이 비정상 범위 → 경고 추가")
-    warning = "- **⚠️ 확인 필요:** 자동 추출한 임대료 값이 비정상적이에요. 반드시 원문 공고문의 임대조건 표를 확인하세요."
-    out, inserted = [], False
-    for line in lines:
-        out.append(line)
-        if not inserted and re.match(r"^(?:#{1,3}\s*|\*{0,2})3\.", line.strip()):
-            out.append(warning)
-            inserted = True
-    return "\n".join(out)
-
-
 def summarize_pdf(pdf_bytes):
     if not pdf_bytes:
         return None
@@ -373,37 +300,20 @@ def summarize_pdf(pdf_bytes):
             if txt:
                 extracted_pages.append(txt)
 
-        full_text = "\n".join(extracted_pages)[:30000]
+        full_text = "\n".join(extracted_pages)[:35000]
         if len(full_text.strip()) < 200:
             print("[요약 건너뜀] 추출된 텍스트 부족")
             return None
 
-        rent_tables = extract_rent_tables(pdf_bytes)
-        rent_block = (
-            f"[임대조건 표 - 셀 단위로 정확히 추출한 데이터, 금액은 반드시 여기서만 가져올 것]\n{rent_tables}\n\n"
-            if rent_tables
-            else ""
-        )
-
         prompt = (
-            "다음은 공공임대주택 입주자 모집공고문 PDF 텍스트이다.\n"
-            "지원자 조건은 [대학생 계층 또는 청년 계층 / 서울·인천 거주 / 1순위]이다.\n"
+            "다음은 공공임대주택(행복주택 또는 매입임대주택) 입주자 모집공고문 PDF 텍스트이다.\n"
+            "지원자 조건은 [대학생 계층 또는 청년 계층 / 서울·인천 거주]이다.\n"
             "인사말이나 구분선(---) 없이 아래 4가지 항목만 핵심 위주로 간결하게 정리하라.\n"
             "각 항목 제목은 반드시 '### 1. ...' 형식으로 작성하고, 세부 내용은 '- **항목:** 내용' 형식으로 작성하라.\n\n"
-            "### 1. 지원 가능 여부 및 모집 인원 (대학생·청년 계층 포함 여부, 단지별·주택형별 모집호수)\n"
+            "### 1. 지원 가능 여부 및 모집 인원 (대학생·청년 계층 포함 여부, 1~3순위 기준, 지역별·주택형별 모집호수)\n"
             "### 2. 핵심 일정 (청약접수, 서류대상자 발표, 서류제출, 최종발표)\n"
-            "### 3. 단지 위치 및 임대조건 (단지별·주택형별 보증금 / 월임대료, 기본 및 최대전환 조건)\n"
+            "### 3. 단지 위치 및 임대조건 (보증금 / 월임대료 기본 및 최대전환 조건)\n"
             "### 4. 필수 주의사항 (중복신청 제한, 청약통장 필요 여부, 특이사항)\n\n"
-            "[임대조건·모집호수 작성 규칙 - 반드시 지킬 것]\n"
-            "1. 금액과 호수는 [임대조건 표]의 값만 사용한다. 본문 텍스트의 숫자는 열 순서가 섞여 있으므로 금액 근거로 쓰지 않는다.\n"
-            "2. 임대보증금은 '계'(합계) 열의 값이다. '계약금'·'잔금' 열은 보증금을 나눠 내는 금액이므로 절대 보증금이나 월임대료로 쓰지 않는다.\n"
-            "3. 월임대료는 '월임대료(원)' 열의 값이며 단위는 원이다. 보증금 단위가 '천원'이면 만원으로 환산해 함께 적는다. (예: 37,400천원 → 3,740만원)\n"
-            "4. 최대전환 조건은 두 가지다: 보증금을 최대로 올리고 월임대료를 낮추는 경우, 보증금을 최대로 낮추고 월임대료를 올리는 경우. 둘 다 적는다.\n"
-            "5. 모집호수는 '모집 예비자수'(금회 공급) 열을 쓴다. '건설호수'와 혼동하지 않는다.\n"
-            "6. 단지가 여러 개면 단지별로 나눠 적는다. 대학생·청년 계층 행은 빠짐없이 적고, 그 외 계층은 한 줄로 요약한다.\n"
-            "7. 표에서 확인할 수 없는 값은 추측하지 말고 '공고문 확인'이라고 적는다.\n"
-            "8. 임대조건 한 줄 형식: '- **[단지] 주택형(계층):** 보증금 3,740만원 / 월 155,830원 (최대전환: 5,540만원 / 월 65,830원 또는 640만원 / 월 246,240원)'\n\n"
-            f"{rent_block}"
             f"[공고문 본문]\n{full_text}"
         )
 
@@ -413,11 +323,8 @@ def summarize_pdf(pdf_bytes):
         )
         res = requests.post(
             api_url,
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0},
-            },
-            timeout=60,
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=40,
         )
         if not res.ok:
             print(f"[Gemini API 오류] ({res.status_code}): {res.text[:200]}")
@@ -425,7 +332,6 @@ def summarize_pdf(pdf_bytes):
 
         data = res.json()
         summary = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        summary = validate_rent_section(summary)
         print("[Gemini 요약 완료]")
         return summary
     except Exception as e:
@@ -470,14 +376,9 @@ def make_todo_block(text):
     }
 
 
-def build_notion_children(source, region, start_dt, end_dt, summary_text, url):
+def build_notion_children(source, notice_type, region, start_dt, end_dt, summary_text, url):
     """공고 상세 페이지 내부를 4색 카드형 콜아웃과 체크리스트로 구성"""
-    if start_dt and start_dt != "-" and end_dt:
-        period_text = f"{start_dt} ~ {end_dt}"
-    elif start_dt and start_dt != "-":
-        period_text = f"공고일 {start_dt} (접수 일정은 아래 요약 참고)"
-    else:
-        period_text = end_dt or "공고문 확인"
+    period_text = f"{start_dt} ~ {end_dt}" if start_dt and start_dt != "-" else (end_dt or "공고문 확인")
 
     children = [
         {
@@ -487,7 +388,11 @@ def build_notion_children(source, region, start_dt, end_dt, summary_text, url):
                 "icon": {"type": "emoji", "emoji": "📌"},
                 "color": "gray_background",
                 "rich_text": [
-                    {"type": "text", "text": {"content": f"[{source} · {region}]  "}, "annotations": {"bold": True}},
+                    {
+                        "type": "text",
+                        "text": {"content": f"[{source} · {notice_type} · {region}]  "},
+                        "annotations": {"bold": True},
+                    },
                     {"type": "text", "text": {"content": f"일정: {period_text}   |   "}},
                     {
                         "type": "text",
@@ -525,7 +430,7 @@ def build_notion_children(source, region, start_dt, end_dt, summary_text, url):
             "object": "block",
             "type": "heading_2",
             "heading_2": {
-                "rich_text": [{"type": "text", "text": {"content": "🤖 AI 공고문 핵심 요약 (대학생·청년 1순위 기준)"}}]
+                "rich_text": [{"type": "text", "text": {"content": "🤖 AI 공고문 핵심 요약 (대학생·청년 기준)"}}]
             },
         }
     )
@@ -582,8 +487,8 @@ def build_notion_children(source, region, start_dt, end_dt, summary_text, url):
     )
     children.extend(
         [
-            make_todo_block("공고문 원문 PDF에서 세부 자격요건 및 배점 기준 직접 확인"),
-            make_todo_block("청약통장 납입횟수 및 1순위 해당 여부 확인"),
+            make_todo_block("공고문 원문 PDF에서 세부 자격요건 및 배점·순위 기준 직접 확인"),
+            make_todo_block("청약통장 필요 여부 및 소득·자산 기준 해당 여부 확인"),
             make_todo_block("청약 접수 시작일·마감일 캘린더 알림 등록"),
         ]
     )
@@ -592,8 +497,8 @@ def build_notion_children(source, region, start_dt, end_dt, summary_text, url):
 
 
 def resolve_deadline_iso(source, raw_end_date, summary_text):
-    """캘린더 뷰용 접수마감일(YYYY-MM-DD) 추출: SH·iH 공고는 요약 본문의 청약접수 마감일 우선 사용"""
-    if source in ("SH", "iH") and summary_text:
+    """캘린더 뷰용 접수마감일(YYYY-MM-DD) 추출: SH 공고는 요약 본문의 청약접수 마감일 우선 사용"""
+    if source == "SH" and summary_text:
         for line in summary_text.splitlines():
             if "청약" in line or "접수" in line:
                 dates = re.findall(r"(20\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})", line)
@@ -608,7 +513,7 @@ def resolve_deadline_iso(source, raw_end_date, summary_text):
     return None
 
 
-def upload_to_notion(db_id, schema, source, title, region, start_dt, raw_end_date, url, summary_text):
+def upload_to_notion(db_id, schema, source, notice_type, title, region, start_dt, raw_end_date, url, summary_text):
     api_url = "https://api.notion.com/v1/pages"
     title_col = next((k for k, v in schema.items() if v.get("type") == "title"), "공고명")
     url_col = next((k for k, v in schema.items() if v.get("type") == "url"), "링크")
@@ -621,6 +526,8 @@ def upload_to_notion(db_id, schema, source, title, region, start_dt, raw_end_dat
         properties["기관"] = {"select": {"name": source}}
     if "지역" in schema:
         properties["지역"] = {"select": {"name": region}}
+    if "유형" in schema and schema["유형"].get("type") == "select":
+        properties["유형"] = {"select": {"name": notice_type}}
     if url_col in schema:
         properties[url_col] = {"url": url}
     if "상태" in schema:
@@ -634,12 +541,12 @@ def upload_to_notion(db_id, schema, source, title, region, start_dt, raw_end_dat
     if iso_date and date_col in schema:
         properties[date_col] = {"date": {"start": iso_date}}
 
-    page_emoji = {"LH": "🏠", "SH": "🏙️", "iH": "🌊"}.get(source, "🏠")
+    page_emoji = "🏠" if source == "LH" else "🏙️"
     payload = {
         "parent": {"database_id": db_id},
         "icon": {"type": "emoji", "emoji": page_emoji},
         "properties": properties,
-        "children": build_notion_children(source, region, start_dt, raw_end_date, summary_text, url),
+        "children": build_notion_children(source, notice_type, region, start_dt, raw_end_date, summary_text, url),
     }
 
     res = requests.post(api_url, headers=NOTION_HEADERS, json=payload, timeout=20)
@@ -647,19 +554,14 @@ def upload_to_notion(db_id, schema, source, title, region, start_dt, raw_end_dat
         raise RuntimeError(f"Notion 업로드 오류 ({res.status_code}): {res.text}")
 
 
-def notify_all(db_id, schema, source, title, region, start_dt, end_dt, url, pdf_bytes):
+def notify_all(db_id, schema, source, notice_type, title, region, start_dt, end_dt, url, pdf_bytes):
     summary_text = summarize_pdf(pdf_bytes)
-    upload_to_notion(db_id, schema, source, title, region, start_dt, end_dt, url, summary_text)
+    upload_to_notion(db_id, schema, source, notice_type, title, region, start_dt, end_dt, url, summary_text)
 
     if DISCORD_WEBHOOK_URL:
-        if start_dt != "-" and end_dt:
-            period = f"{start_dt} ~ {end_dt}"
-        elif start_dt != "-":
-            period = f"공고일 {start_dt}"
-        else:
-            period = end_dt
+        period = f"{start_dt} ~ {end_dt}" if start_dt != "-" else end_dt
         content = (
-            f"🏠 **[{source}] 새 공고 노션 등록 완료**\n"
+            f"🏠 **[{source} · {notice_type}] 새 공고 노션 등록 완료**\n"
             f"**{title}**\n"
             f"• 지역: {region} | 일정: {period}\n"
             f"• 링크: {url}"
@@ -686,42 +588,54 @@ def fetch_lh_notices(db_id, schema, history, existing_urls, existing_titles):
     new_count = 0
 
     for cnp_cd in TARGET_REGIONS:
-        for status in ["공고중", "접수중"]:
-            params = {
-                "serviceKey": decoded_key,
-                "PG_SZ": "50",
-                "PAGE": "1",
-                "UPP_AIS_TP_CD": "06",
-                "CNP_CD": cnp_cd,
-                "PAN_SS": status,
-            }
-            try:
-                res = requests.get(url, params=params, timeout=15)
-                data = res.json()
-                items = data[1].get("dsList", []) if isinstance(data, list) and len(data) > 1 else []
+        for upp_cd, category_label in TARGET_CATEGORIES:
+            for status in ["공고중", "접수중"]:
+                params = {
+                    "serviceKey": decoded_key,
+                    "PG_SZ": "50",
+                    "PAGE": "1",
+                    "UPP_AIS_TP_CD": upp_cd,
+                    "CNP_CD": cnp_cd,
+                    "PAN_SS": status,
+                }
+                try:
+                    res = requests.get(url, params=params, timeout=15)
+                    data = res.json()
+                    items = data[1].get("dsList", []) if isinstance(data, list) and len(data) > 1 else []
 
-                for item in items:
-                    notice_id = f"LH_{item.get('PAN_ID')}"
-                    title = item.get("PAN_NM", "")
-                    dtl_url = item.get("DTL_URL", "https://apply.lh.or.kr").strip()
+                    for item in items:
+                        notice_id = f"LH_{item.get('PAN_ID')}"
+                        title = item.get("PAN_NM", "")
+                        dtl_url = item.get("DTL_URL", "https://apply.lh.or.kr").strip()
 
-                    if not any(kw in title for kw in KEYWORDS):
-                        continue
-                    if is_duplicate(notice_id, title, dtl_url, history, existing_urls, existing_titles):
-                        continue
+                        if not any(kw in title for kw in KEYWORDS):
+                            continue
+                        if is_duplicate(notice_id, title, dtl_url, history, existing_urls, existing_titles):
+                            continue
 
-                    region = item.get("CNP_CD_NM", "수도권")
-                    start_dt = item.get("PAN_NT_ST_DT", "-")
-                    end_dt = item.get("CLSG_DT", "-")
-                    pdf_bytes = fetch_lh_pdf_bytes(item, dtl_url)
+                        region = item.get("CNP_CD_NM", "수도권")
+                        start_dt = item.get("PAN_NT_ST_DT", "-")
+                        end_dt = item.get("CLSG_DT", "-")
+                        pdf_bytes = fetch_lh_pdf_bytes(item, dtl_url)
 
-                    notify_all(db_id, schema, "LH", title, region, start_dt, end_dt, dtl_url, pdf_bytes)
-                    history.add(notice_id)
-                    existing_urls.add(dtl_url)
-                    existing_titles.add(normalize_title(title))
-                    new_count += 1
-            except Exception as e:
-                print(f"[LH 조회 오류] region={cnp_cd}, status={status}: {e}")
+                        notify_all(
+                            db_id,
+                            schema,
+                            "LH",
+                            category_label,
+                            title,
+                            region,
+                            start_dt,
+                            end_dt,
+                            dtl_url,
+                            pdf_bytes,
+                        )
+                        history.add(notice_id)
+                        existing_urls.add(dtl_url)
+                        existing_titles.add(normalize_title(title))
+                        new_count += 1
+                except Exception as e:
+                    print(f"[LH 조회 오류] region={cnp_cd}, type={upp_cd}, status={status}: {e}")
 
     return new_count
 
@@ -750,101 +664,18 @@ def fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles):
             if is_duplicate(notice_id, title, full_url, history, existing_urls, existing_titles):
                 continue
 
+            notice_type = "매입임대" if ("매입임대" in title or "기숙사형" in title) else "행복주택"
             cols = [td.get_text(strip=True) for td in row.select("td")]
             raw_date = cols[-2] if len(cols) >= 3 else "-"
             pdf_bytes = download_sh_pdf_bytes(full_url)
 
-            notify_all(db_id, schema, "SH", title, "서울특별시", "-", raw_date, full_url, pdf_bytes)
+            notify_all(db_id, schema, "SH", notice_type, title, "서울특별시", "-", raw_date, full_url, pdf_bytes)
             history.add(notice_id)
             existing_urls.add(full_url)
             existing_titles.add(normalize_title(title))
             new_count += 1
     except Exception as e:
         print(f"[SH 크롤링 오류]: {e}")
-
-    return new_count
-
-
-IH_BASE = "https://www.ih.co.kr"
-IH_LIST_URL = IH_BASE + "/main/bbs/bbsMsgList.do?cate1=general&bcd=notice&pgdiv=general&pgno={page}"
-IH_MAX_PAGES = 2
-# iH 게시판에는 모집 공고 외에 추첨결과·계약안내·상가 공고가 섞여 있어서 따로 걸러낸다
-IH_EXCLUDE_WORDS = ["결과", "추첨", "지정", "계약체결", "입주안내", "일정 안내", "지연", "상가", "발표"]
-
-
-def download_ih_pdf_bytes(detail_url, session):
-    """iH 공고 상세 페이지의 첨부파일 중 '공고문' PDF를 우선 다운로드 (hwp만 있으면 None)"""
-    try:
-        res = session.get(detail_url, timeout=15)
-        res.raise_for_status()
-        soup = BeautifulSoup(res.text, "html.parser")
-
-        candidates = []
-        for a in soup.select("a[href*='bbsMsgFileDown.do']"):
-            href = a.get("href", "")
-            name = a.get_text(" ", strip=True)
-            if "bcd=notice" not in href or not name.lower().endswith(".pdf"):
-                continue
-            priority = 0 if "공고" in name else 1
-            candidates.append((priority, name, urllib.parse.urljoin(IH_BASE, href)))
-
-        for _, name, file_url in sorted(candidates):
-            file_res = session.get(file_url, headers={"Referer": detail_url}, timeout=25)
-            if file_res.ok and b"%PDF" in file_res.content[:1024]:
-                print(f"[iH PDF 다운로드 성공] {name}")
-                return file_res.content
-        print(f"[iH PDF 없음] PDF 공고문 첨부가 없음(hwp 등): {detail_url}")
-    except Exception as e:
-        print(f"[iH PDF 다운로드 건너뜀] {detail_url}: {e}")
-    return None
-
-
-def fetch_ih_notices(db_id, schema, history, existing_urls, existing_titles):
-    """인천도시공사(iH) 임대 입주자모집공고 게시판 크롤링"""
-    new_count = 0
-    session = requests.Session()
-    session.headers.update(HTTP_HEADERS)
-
-    for page in range(1, IH_MAX_PAGES + 1):
-        try:
-            res = session.get(IH_LIST_URL.format(page=page), timeout=15)
-            res.raise_for_status()
-            soup = BeautifulSoup(res.text, "html.parser")
-        except Exception as e:
-            print(f"[iH 목록 조회 오류] page={page}: {e}")
-            continue
-
-        for title_tag in soup.select("p.title a[href*='bbsMsgDetail.do']"):
-            title = title_tag.get_text(strip=True)
-            href = title_tag.get("href", "")
-
-            if "모집" not in title or not any(kw in title for kw in KEYWORDS):
-                continue
-            if any(w in title for w in IH_EXCLUDE_WORDS):
-                continue
-
-            seq_match = re.search(r"msg_seq=(\d+)", href)
-            if not seq_match:
-                continue
-            msg_seq = seq_match.group(1)
-            notice_id = f"IH_{msg_seq}"
-            # pgno 등 페이지 위치 파라미터를 빼고 고정 URL로 저장해야 중복 체크가 안정적이다
-            detail_url = f"{IH_BASE}/main/bbs/bbsMsgDetail.do?msg_seq={msg_seq}&cate1=general&bcd=notice&pgdiv=general"
-
-            if is_duplicate(notice_id, title, detail_url, history, existing_urls, existing_titles):
-                continue
-
-            item = title_tag.find_parent("li")
-            date_tag = item.select_one("li[title='작성일']") if item else None
-            posted_date = date_tag.get_text(strip=True) if date_tag else "-"
-
-            pdf_bytes = download_ih_pdf_bytes(detail_url, session)
-            # iH 목록에는 접수마감일이 없어서 end_dt는 비워두고, AI 요약의 청약접수 일정에서 마감일을 뽑는다
-            notify_all(db_id, schema, "iH", title, "인천광역시", posted_date, "", detail_url, pdf_bytes)
-            history.add(notice_id)
-            existing_urls.add(detail_url)
-            existing_titles.add(normalize_title(title))
-            new_count += 1
 
     return new_count
 
@@ -857,8 +688,7 @@ if __name__ == "__main__":
 
     lh_new = fetch_lh_notices(db_id, schema, history, existing_urls, existing_titles)
     sh_new = fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles)
-    ih_new = fetch_ih_notices(db_id, schema, history, existing_urls, existing_titles)
     save_history(history)
-    print(f"완료 - LH 신규 {lh_new}건, SH 신규 {sh_new}건, iH 신규 {ih_new}건 노션 업로드 완료")
+    print(f"완료 - LH 신규 {lh_new}건, SH 신규 {sh_new}건 노션 업로드 완료")
 
 # END OF FILE
