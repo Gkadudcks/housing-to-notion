@@ -26,6 +26,13 @@ KEYWORDS = [
     "경쟁률",
     "서류제출",
 ]
+EXCLUDE_KEYWORDS = [
+    "신혼",
+    "신생아",
+    "다자녀",
+    "고령자",
+    "창업지원",
+]
 TARGET_REGIONS = ["11", "28"]  # 11: 서울, 28: 인천
 TARGET_CATEGORIES = [
     ("06", "행복주택"),
@@ -50,6 +57,17 @@ SECTION_STYLES = {
 def normalize_title(title):
     """공백·특수기호 차이로 인한 동일 공고 중복 등록 방지용 정규화"""
     return re.sub(r"\s+", "", str(title)).strip()
+
+
+def is_target_notice(title):
+    """수집 대상 키워드 확인 및 신혼·신생아 등 비대상 전용 공고 제외"""
+    if not any(kw in title for kw in KEYWORDS):
+        return False
+    if any(ex in title for ex in EXCLUDE_KEYWORDS):
+        # 청년·대학생이 제목에 함께 명시된 통합 공고만 허용
+        if not any(youth_kw in title for youth_kw in ("청년", "대학생")):
+            return False
+    return True
 
 
 def load_history():
@@ -608,7 +626,7 @@ def fetch_lh_notices(db_id, schema, history, existing_urls, existing_titles):
                         title = item.get("PAN_NM", "")
                         dtl_url = item.get("DTL_URL", "https://apply.lh.or.kr").strip()
 
-                        if not any(kw in title for kw in KEYWORDS):
+                        if not is_target_notice(title):
                             continue
                         if is_duplicate(notice_id, title, dtl_url, history, existing_urls, existing_titles):
                             continue
@@ -659,7 +677,7 @@ def fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles):
             full_url = urllib.parse.urljoin(list_url, href).strip()
             notice_id = f"SH_{href}"
 
-            if not any(kw in title for kw in KEYWORDS):
+            if not is_target_notice(title):
                 continue
             if is_duplicate(notice_id, title, full_url, history, existing_urls, existing_titles):
                 continue
