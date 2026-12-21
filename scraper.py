@@ -3,6 +3,7 @@ import os
 import re
 import json
 import urllib.parse
+from datetime import datetime, timezone, timedelta
 import requests
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
@@ -39,6 +40,7 @@ TARGET_CATEGORIES = [
     ("13", "매입임대"),
 ]
 
+KST = timezone(timedelta(hours=9))
 HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 NOTION_HEADERS = {
     "Authorization": f"Bearer {NOTION_TOKEN}",
@@ -64,7 +66,6 @@ def is_target_notice(title):
     if not any(kw in title for kw in KEYWORDS):
         return False
     if any(ex in title for ex in EXCLUDE_KEYWORDS):
-        # 청년·대학생이 제목에 함께 명시된 통합 공고만 허용
         if not any(youth_kw in title for youth_kw in ("청년", "대학생")):
             return False
     return True
@@ -82,42 +83,56 @@ def save_history(history):
         json.dump(sorted(list(history)), f, ensure_ascii=False, indent=2)
 
 
-def find_database_in_page(block_id, depth=0):
-    """사용자가 꾸민 메인 페이지는 건드리지 않고 기존 인라인 DB만 탐색"""
+def collect_databases_in_page(block_id, depth=0):
+    """사용자가 꾸민 메인 페이지는 건드리지 않고 기존 인라인 DB 목록을 탐색"""
     if depth > 3:
-        return None
+        return []
 
-    children_url = f"https://api.notion.com/v1/blocks/{block_id}/children?page_size=100"
-    res = requests.get(children_url, headers=NOTION_HEADERS, timeout=15)
-    if not res.ok:
-        if depth == 0:
-            raise RuntimeError(f"노션 페이지 접근 실패 ({res.status_code}): {res.text}")
-        return None
+    found = []
+    cursor = None
+    while True:
+        children_url = f"https://api.notion.com/v1/blocks/{block_id}/children?page_size=100"
+        if cursor:
+            children_url += f"&start_cursor={cursor}"
+        res = requests.get(children_url, headers=NOTION_HEADERS, timeout=15)
+        if not res.ok:
+            if depth == 0:
+                raise RuntimeError(f"노션 페이지 접근 실패 ({res.status_code}): {res.text}")
+            return found
 
-    blocks = res.json().get("results", [])
-    for block in blocks:
-        if block.get("type") == "child_database":
-            return block["id"]
+        data = res.json()
+        blocks = data.get("results", [])
+        for block in blocks:
+            if block.get("type") == "child_database":
+                title = block.get("child_database", {}).get("title", "")
+                found.append((block["id"], title))
 
-    for block in blocks:
-        if block.get("has_children") and block.get("type") in (
-            "column_list",
-            "column",
-            "callout",
-            "toggle",
-            "synced_block",
-        ):
-            found = find_database_in_page(block["id"], depth + 1)
-            if found:
-                return found
+        for block in blocks:
+            if block.get("has_children") and block.get("type") in (
+                "column_list",
+                "column",
+                "callout",
+                "toggle",
+                "synced_block",
+            ):
+                found.extend(collect_databases_in_page(block["id"], depth + 1))
 
-    return None
+        if not data.get("has_more"):
+            break
+        cursor = data.get("next_cursor")
+
+    return found
 
 
 def get_or_create_database():
-    existing_db_id = find_database_in_page(NOTION_PAGE_ID)
-    if existing_db_id:
-        return existing_db_id
+    dbs = collect_databases_in_page(NOTION_PAGE_ID)
+    if dbs:
+        for db_id, title in dbs:
+            if title == DB_TITLE:
+                print(f"[노션 DB 선택] '{title}' ({db_id})")
+                return db_id
+        print(f"[노션 DB 선택 - 첫 번째 DB 사용] '{dbs[0][1]}' ({dbs[0][0]})")
+        return dbs[0][0]
 
     create_url = "https://api.notion.com/v1/databases"
     payload = {
@@ -168,7 +183,7 @@ def fetch_existing_notion_records(db_id, schema):
             payload["start_cursor"] = next_cursor
         res = requests.post(query_url, headers=NOTION_HEADERS, json=payload, timeout=15)
         if not res.ok:
-            print(f"[노션 기존 목록 조회 경고] ({res.status_code}): {res.text[:150]}")
+            print(f"[노션 기존 목록 조회 경고] ({res.status_code}): {res.text[:200]}")
             break
 
         data = res.json()
@@ -188,6 +203,59 @@ def fetch_existing_notion_records(db_id, schema):
 
     print(f"[중복 체크] 노션 기존 공고 {len(existing_urls)}건 확인 완료")
     return existing_urls, existing_titles
+
+
+def cleanup_expired_notices(db_id, schema):
+    """접수마감일이 오늘(KST)보다 이전인 공고를 노션 DB에서 자동 제거(보관 처리)"""
+    date_col = next((k for k, v in schema.items() if v.get("type") == "date"), None)
+    if not date_col:
+        print("[자동 정리 건너뜀] 날짜(date) 속성이 DB에 없음")
+        return 0
+
+    today_str = datetime.now(KST).strftime("%Y-%m-%d")
+    query_url = f"https://api.notion.com/v1/databases/{db_id}/query"
+    expired_ids = []
+    cursor = None
+
+    while True:
+        payload = {
+            "filter": {
+                "property": date_col,
+                "date": {"before": today_str},
+            },
+            "page_size": 100,
+        }
+        if cursor:
+            payload["start_cursor"] = cursor
+
+        res = requests.post(query_url, headers=NOTION_HEADERS, json=payload, timeout=15)
+        if not res.ok:
+            print(f"[만료 공고 조회 경고] ({res.status_code}): {res.text[:200]}")
+            return 0
+
+        data = res.json()
+        for page in data.get("results", []):
+            expired_ids.append(page["id"])
+
+        if not data.get("has_more"):
+            break
+        cursor = data.get("next_cursor")
+
+    archived_count = 0
+    for page_id in expired_ids:
+        del_res = requests.patch(
+            f"https://api.notion.com/v1/pages/{page_id}",
+            headers=NOTION_HEADERS,
+            json={"archived": True},
+            timeout=15,
+        )
+        if del_res.ok:
+            archived_count += 1
+        else:
+            print(f"[만료 공고 제거 실패] page_id={page_id} ({del_res.status_code})")
+
+    print(f"[자동 정리] 기준일 {today_str} 이전 마감 공고 {archived_count}/{len(expired_ids)}건 DB에서 제거 완료")
+    return archived_count
 
 
 def fetch_lh_pdf_bytes(item, dtl_url):
@@ -220,6 +288,9 @@ def fetch_lh_pdf_bytes(item, dtl_url):
         }
         try:
             res = requests.get(detail_api, params=params, timeout=15)
+            if not res.ok:
+                print(f"[LH 상세 API HTTP 오류] PAN_ID={pan_id}, code={spl_code}: status={res.status_code}")
+                continue
             data = res.json()
             if isinstance(data, list):
                 for block in data:
@@ -397,6 +468,7 @@ def make_todo_block(text):
 def build_notion_children(source, notice_type, region, start_dt, end_dt, summary_text, url):
     """공고 상세 페이지 내부를 4색 카드형 콜아웃과 체크리스트로 구성"""
     period_text = f"{start_dt} ~ {end_dt}" if start_dt and start_dt != "-" else (end_dt or "공고문 확인")
+    date_label = f"게시일: {end_dt}" if source == "SH" and start_dt == "-" else f"일정: {period_text}"
 
     children = [
         {
@@ -411,7 +483,7 @@ def build_notion_children(source, notice_type, region, start_dt, end_dt, summary
                         "text": {"content": f"[{source} · {notice_type} · {region}]  "},
                         "annotations": {"bold": True},
                     },
-                    {"type": "text", "text": {"content": f"일정: {period_text}   |   "}},
+                    {"type": "text", "text": {"content": f"{date_label}   |   "}},
                     {
                         "type": "text",
                         "text": {"content": "👉 원문 공고 페이지 바로가기 ↗", "link": {"url": url}},
@@ -515,14 +587,16 @@ def build_notion_children(source, notice_type, region, start_dt, end_dt, summary
 
 
 def resolve_deadline_iso(source, raw_end_date, summary_text):
-    """캘린더 뷰용 접수마감일(YYYY-MM-DD) 추출: SH 공고는 요약 본문의 청약접수 마감일 우선 사용"""
-    if source == "SH" and summary_text:
-        for line in summary_text.splitlines():
-            if "청약" in line or "접수" in line:
-                dates = re.findall(r"(20\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})", line)
-                if dates:
-                    y, m, d = dates[-1]
-                    return f"{y}-{int(m):02d}-{int(d):02d}"
+    """캘린더 뷰 및 자동 정리용 접수마감일(YYYY-MM-DD) 추출"""
+    if source == "SH":
+        if summary_text:
+            for line in summary_text.splitlines():
+                if "청약" in line or "접수" in line:
+                    dates = re.findall(r"(20\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})", line)
+                    if dates:
+                        y, m, d = dates[-1]
+                        return f"{y}-{int(m):02d}-{int(d):02d}"
+        return None  # 요약에서 접수마감일을 못 찾으면 게시일 기준 자동 삭제 방지
 
     if raw_end_date:
         match = re.search(r"(20\d{2})[.\-/]?(\d{2})[.\-/]?(\d{2})", str(raw_end_date))
@@ -531,7 +605,7 @@ def resolve_deadline_iso(source, raw_end_date, summary_text):
     return None
 
 
-def upload_to_notion(db_id, schema, source, notice_type, title, region, start_dt, raw_end_date, url, summary_text):
+def upload_to_notion(db_id, schema, source, notice_type, title, region, start_dt, raw_end_date, url, summary_text, iso_date):
     api_url = "https://api.notion.com/v1/pages"
     title_col = next((k for k, v in schema.items() if v.get("type") == "title"), "공고명")
     url_col = next((k for k, v in schema.items() if v.get("type") == "url"), "링크")
@@ -555,7 +629,6 @@ def upload_to_notion(db_id, schema, source, notice_type, title, region, start_dt
         elif st_type == "status":
             properties["상태"] = {"status": {"name": "검토전"}}
 
-    iso_date = resolve_deadline_iso(source, raw_end_date, summary_text)
     if iso_date and date_col in schema:
         properties[date_col] = {"date": {"start": iso_date}}
 
@@ -572,12 +645,30 @@ def upload_to_notion(db_id, schema, source, notice_type, title, region, start_dt
         raise RuntimeError(f"Notion 업로드 오류 ({res.status_code}): {res.text}")
 
 
-def notify_all(db_id, schema, source, notice_type, title, region, start_dt, end_dt, url, pdf_bytes):
+def notify_all(db_id, schema, source, notice_type, title, region, start_dt, end_dt, url, pdf_bytes, today_str):
     summary_text = summarize_pdf(pdf_bytes)
-    upload_to_notion(db_id, schema, source, notice_type, title, region, start_dt, end_dt, url, summary_text)
+    iso_date = resolve_deadline_iso(source, end_dt, summary_text)
+
+    if iso_date and iso_date < today_str:
+        print(f"[마감 경과 건너뜀] {title} (마감일: {iso_date})")
+        return False
+
+    upload_to_notion(
+        db_id,
+        schema,
+        source,
+        notice_type,
+        title,
+        region,
+        start_dt,
+        end_dt,
+        url,
+        summary_text,
+        iso_date,
+    )
 
     if DISCORD_WEBHOOK_URL:
-        period = f"{start_dt} ~ {end_dt}" if start_dt != "-" else end_dt
+        period = f"{start_dt} ~ {end_dt}" if start_dt != "-" else (iso_date or end_dt)
         content = (
             f"🏠 **[{source} · {notice_type}] 새 공고 노션 등록 완료**\n"
             f"**{title}**\n"
@@ -586,7 +677,11 @@ def notify_all(db_id, schema, source, notice_type, title, region, start_dt, end_
         )
         if summary_text:
             content += f"\n\n{summary_text[:1400]}"
-        requests.post(DISCORD_WEBHOOK_URL, json={"content": content}, timeout=10)
+        discord_res = requests.post(DISCORD_WEBHOOK_URL, json={"content": content}, timeout=10)
+        if not discord_res.ok:
+            print(f"[Discord 알림 오류] ({discord_res.status_code}): {discord_res.text[:150]}")
+
+    return True
 
 
 def is_duplicate(notice_id, title, url, history, existing_urls, existing_titles):
@@ -600,7 +695,7 @@ def is_duplicate(notice_id, title, url, history, existing_urls, existing_titles)
     return False
 
 
-def fetch_lh_notices(db_id, schema, history, existing_urls, existing_titles):
+def fetch_lh_notices(db_id, schema, history, existing_urls, existing_titles, today_str):
     url = "https://apis.data.go.kr/B552555/lhLeaseNoticeInfo1/lhLeaseNoticeInfo1"
     decoded_key = urllib.parse.unquote(LH_API_KEY)
     new_count = 0
@@ -618,8 +713,17 @@ def fetch_lh_notices(db_id, schema, history, existing_urls, existing_titles):
                 }
                 try:
                     res = requests.get(url, params=params, timeout=15)
+                    if not res.ok:
+                        print(f"[LH API HTTP 오류] region={cnp_cd}, type={upp_cd}, status={status}: {res.status_code}")
+                        continue
+
                     data = res.json()
-                    items = data[1].get("dsList", []) if isinstance(data, list) and len(data) > 1 else []
+                    if not isinstance(data, list) or len(data) < 2:
+                        print(f"[LH API 응답 이상] region={cnp_cd}, type={upp_cd}, status={status}: {str(data)[:200]}")
+                        continue
+
+                    items = data[1].get("dsList", []) or []
+                    print(f"[LH 조회] region={cnp_cd}, type={category_label}({upp_cd}), status={status} -> {len(items)}건")
 
                     for item in items:
                         notice_id = f"LH_{item.get('PAN_ID')}"
@@ -627,16 +731,23 @@ def fetch_lh_notices(db_id, schema, history, existing_urls, existing_titles):
                         dtl_url = item.get("DTL_URL", "https://apply.lh.or.kr").strip()
 
                         if not is_target_notice(title):
+                            print(f"[LH 필터 제외] {title}")
                             continue
                         if is_duplicate(notice_id, title, dtl_url, history, existing_urls, existing_titles):
                             continue
 
+                        end_dt = item.get("CLSG_DT", "-")
+                        pre_deadline = resolve_deadline_iso("LH", end_dt, None)
+                        if pre_deadline and pre_deadline < today_str:
+                            print(f"[LH 마감 경과 건너뜀] {title} (마감일: {pre_deadline})")
+                            history.add(notice_id)
+                            continue
+
                         region = item.get("CNP_CD_NM", "수도권")
                         start_dt = item.get("PAN_NT_ST_DT", "-")
-                        end_dt = item.get("CLSG_DT", "-")
                         pdf_bytes = fetch_lh_pdf_bytes(item, dtl_url)
 
-                        notify_all(
+                        uploaded = notify_all(
                             db_id,
                             schema,
                             "LH",
@@ -647,18 +758,20 @@ def fetch_lh_notices(db_id, schema, history, existing_urls, existing_titles):
                             end_dt,
                             dtl_url,
                             pdf_bytes,
+                            today_str,
                         )
                         history.add(notice_id)
-                        existing_urls.add(dtl_url)
-                        existing_titles.add(normalize_title(title))
-                        new_count += 1
+                        if uploaded:
+                            existing_urls.add(dtl_url)
+                            existing_titles.add(normalize_title(title))
+                            new_count += 1
                 except Exception as e:
                     print(f"[LH 조회 오류] region={cnp_cd}, type={upp_cd}, status={status}: {e}")
 
     return new_count
 
 
-def fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles):
+def fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles, today_str):
     list_url = "https://housing.seoul.go.kr/site/main/sh/publicLease/list"
     new_count = 0
 
@@ -666,8 +779,14 @@ def fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles):
         res = requests.get(list_url, headers=HTTP_HEADERS, timeout=15)
         res.raise_for_status()
         soup = BeautifulSoup(res.text, "html.parser")
+        rows = soup.select("table tbody tr")
 
-        for row in soup.select("table tbody tr"):
+        if not rows:
+            print("[SH 크롤링 경고] 테이블 행(table tbody tr) 0건 — 페이지 구조 변경 여부 확인 필요")
+            return 0
+        print(f"[SH 조회] 목록 {len(rows)}건 확인")
+
+        for row in rows:
             link_tag = row.select_one("td a")
             if not link_tag:
                 continue
@@ -678,6 +797,7 @@ def fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles):
             notice_id = f"SH_{href}"
 
             if not is_target_notice(title):
+                print(f"[SH 필터 제외] {title}")
                 continue
             if is_duplicate(notice_id, title, full_url, history, existing_urls, existing_titles):
                 continue
@@ -687,11 +807,24 @@ def fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles):
             raw_date = cols[-2] if len(cols) >= 3 else "-"
             pdf_bytes = download_sh_pdf_bytes(full_url)
 
-            notify_all(db_id, schema, "SH", notice_type, title, "서울특별시", "-", raw_date, full_url, pdf_bytes)
+            uploaded = notify_all(
+                db_id,
+                schema,
+                "SH",
+                notice_type,
+                title,
+                "서울특별시",
+                "-",
+                raw_date,
+                full_url,
+                pdf_bytes,
+                today_str,
+            )
             history.add(notice_id)
-            existing_urls.add(full_url)
-            existing_titles.add(normalize_title(title))
-            new_count += 1
+            if uploaded:
+                existing_urls.add(full_url)
+                existing_titles.add(normalize_title(title))
+                new_count += 1
     except Exception as e:
         print(f"[SH 크롤링 오류]: {e}")
 
@@ -699,14 +832,18 @@ def fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles):
 
 
 if __name__ == "__main__":
+    today_str = datetime.now(KST).strftime("%Y-%m-%d")
+    print(f"[실행 시작] 기준일(KST): {today_str}")
+
     db_id = get_or_create_database()
     schema = inspect_database_schema(db_id)
     history = load_history()
     existing_urls, existing_titles = fetch_existing_notion_records(db_id, schema)
 
-    lh_new = fetch_lh_notices(db_id, schema, history, existing_urls, existing_titles)
-    sh_new = fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles)
+    lh_new = fetch_lh_notices(db_id, schema, history, existing_urls, existing_titles, today_str)
+    sh_new = fetch_sh_notices(db_id, schema, history, existing_urls, existing_titles, today_str)
+    expired_removed = cleanup_expired_notices(db_id, schema)
     save_history(history)
-    print(f"완료 - LH 신규 {lh_new}건, SH 신규 {sh_new}건 노션 업로드 완료")
+    print(f"완료 - LH 신규 {lh_new}건, SH 신규 {sh_new}건 등록 / 마감 공고 {expired_removed}건 정리 완료")
 
 # END OF FILE
